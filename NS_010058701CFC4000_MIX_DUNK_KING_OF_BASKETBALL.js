@@ -2,7 +2,8 @@
 // @name         [010058701CFC4000] MIX DUNK -KING OF BASKETBALL-
 // @version      1.0.0
 // @author       GO123
-// * Idea Factory,Otomate
+// @description  Yuzu
+// * Idea Factory, Otomate
 // * Unity
 // ==/UserScript==
 const gameVer = '1.0.0';
@@ -12,13 +13,12 @@ const mainHandler = trans.send(handler, '200++');
 
 setHook({
     '1.0.0': {
-        [0x81d3a180 - 0x80004000]: mainHandler, // text
-
+        [0x81d3a180 - 0x80004000]: mainHandler.bind_(null, 0, "text"),
     }
 }[globalThis.gameVer = globalThis.gameVer ?? gameVer]);
 
-function handler(regs) {
-    const address = regs[0].value;
+function handler(regs, index, hookname) {
+    const address = regs[index].value;
     console.log('onEnter');
     // console.log(hexdump(address, { header: false, ansi: false, length: 0x50 }));
 
