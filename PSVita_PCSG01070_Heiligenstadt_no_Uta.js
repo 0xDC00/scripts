@@ -1,18 +1,17 @@
 // ==UserScript==
-// @name         [PCSG01070]  Heiligenstadt no Uta
+// @name         [PCSG01070] Heiligenstadt no Uta
+// @version      1.00
 // @author       GO123
 // @description  Vita3k v0.2.1 4549
-// *Nippon Cultural Broadcasting Extend Inc
+// * Nippon Cultural Broadcasting Extend Inc
 // ==/UserScript==
 
-//------------------------------------------------
 const { setHook } = require("./libVita3k.js");
 
 const mainHandler = trans.send(handler, "200+"); // join 200ms
 
 setHook({
-    0x829668a0: mainHandler.bind_(null, 0, 0, "dialogue"),//dialogue
-
+    0x829668a0: mainHandler.bind_(null, 0, 0, "dialogue"),
 });
 
 function handler(regs, index, offset, hookname) {
@@ -24,7 +23,6 @@ function handler(regs, index, offset, hookname) {
     const len = address.add(0x8).readU32() * 2;
     let s = address.add(0xC).readUtf16String(len);
     s = s.replaceAll(/[\s]/g, '');
-
 
     return s;
 }
