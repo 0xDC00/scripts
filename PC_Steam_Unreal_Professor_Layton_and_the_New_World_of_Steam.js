@@ -47,8 +47,13 @@ const TALK_NAME = "TalkWindowView.WidgetTree.NameText";
 const TALK_TEXT = "TalkWindowView.WidgetTree.TalkText";
 const SUBTITLE = "CutsceneSubtitles.WidgetTree.furiganaTextPanel.WBP_FuriganaRichTextBox_C.WidgetTree.richText";
 const QUIZ_TITLE = "WBP_QuizUI_C.WidgetTree.furigana_quizTitle.WidgetTree.Text";
-// typewriter copy of TALK_TEXT; furigana reading labels
-const IGNORED = ["TalkWindowView.WidgetTree.furigana.", "canvas_furigana"];
+// typewriter copy of TALK_TEXT; furigana reading labels;
+// talk/cutscene control guides (auto, pause, log, skip, quick save), set while hidden
+const IGNORED = [
+    "TalkWindowView.WidgetTree.furigana.", "canvas_furigana",
+    ".WidgetTree.UIText_Auto", ".WidgetTree.UIText_Pause", ".WidgetTree.UIText_GuidePause",
+    ".WidgetTree.UIText_Log", ".WidgetTree.UIText_Skip", ".WidgetTree.UIText_QuickSave",
+];
 const NUMERIC = /^[\s\d０-９.,:：\/／%％+\-×]*$/;
 
 // All other UI text (puzzles, hints, menus, dialogs, locations, quest/journal entries) is collected:
@@ -90,13 +95,15 @@ function flush() {
     if (blocks.length !== 0) handlerLine(blocks.join("\n\n"));
 }
 
-let lastName = "";
+// name set for the next talk line; null once it has been sent
+let pendingName = null;
 let lastSubtitle = "";
 
 function onText(ctx, raw) {
-    // talk window: the name is only set when the speaker changes; the line is set once, fully revealed
+    // talk window: the name is set when a bubble / speaker starts; each line of the bubble is set
+    // once, fully revealed. The name is sent with the first line only.
     if (ctx.endsWith(TALK_NAME) === true) {
-        lastName = raw;
+        pendingName = clean(raw);
         return;
     }
     if (IGNORED.some(x => ctx.includes(x)) === true) return;
@@ -104,7 +111,8 @@ function onText(ctx, raw) {
     const s = clean(raw);
     if (s === "") return;
     if (ctx.endsWith(TALK_TEXT) === true) {
-        handlerLine(lastName === "" ? s : lastName + "\n" + s);
+        handlerLine(pendingName === null || pendingName === "" ? s : pendingName + "\n" + s);
+        pendingName = null;
     }
     // cutscene subtitles: one full line per call
     else if (ctx.endsWith(SUBTITLE) === true) {
