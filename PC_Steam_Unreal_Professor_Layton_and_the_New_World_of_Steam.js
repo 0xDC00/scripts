@@ -30,26 +30,40 @@ function readFText(address) {
 }
 
 function readUIText(uiText) {
-    return readFText(uiText.add(OFFSET_CUSTOM_TEXT).readPointer().add(OFFSET_TEXT));
+    const customText = uiText.add(OFFSET_CUSTOM_TEXT).readPointer();
+    return customText.isNull() === true ? "" : readFText(customText.add(OFFSET_TEXT));
 }
 
-// <ruby text="furigana">base</> -> base; drop <img/> and other tags
+// <ruby text="furigana">base</> -> base; <text_align text="..."/> -> text; drop <img/> and other tags
 function clean(s) {
-    return s.replace(/<ruby[^>]*>(.*?)<\/>/g, "$1").replace(/<[^>]*>/g, "").trim();
+    return s.replace(/<ruby[^>]*>(.*?)<\/>/g, "$1")
+        .replace(/<text_align text="([^"]*)"[^>]*\/>/g, "$1")
+        .replace(/<[^>]*>/g, "")
+        .replace(/&quot;/g, "\"").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&")
+        .trim();
 }
 
-// Puzzle widgets set a block one line at a time, furigana text boxes reveal a line in segments
+const TALK_NAME = "TalkWindowView.WidgetTree.NameText";
+const TALK_TEXT = "TalkWindowView.WidgetTree.TalkText";
+const SUBTITLE = "CutsceneSubtitles.WidgetTree.furiganaTextPanel.WBP_FuriganaRichTextBox_C.WidgetTree.richText";
+const QUIZ_TITLE = "WBP_QuizUI_C.WidgetTree.furigana_quizTitle.WidgetTree.Text";
+// typewriter copy of TALK_TEXT; furigana reading labels
+const IGNORED = ["TalkWindowView.WidgetTree.furigana.", "canvas_furigana"];
+const NUMERIC = /^[\s\d０-９.,:：\/／%％+\-×]*$/;
+
+// All other UI text (puzzles, hints, menus, dialogs, locations, quest/journal entries) is collected:
+// widgets set a block one line at a time, furigana text boxes reveal a line in segments
 // ("全", "全ての", "条件", "全ての条件を", ...), and the whole sequence may be replayed.
 // Distinct values are collected per widget path; on flush, values contained in another value
-// (segments, partial reveals) are dropped. The block is sent once the widgets stop updating.
-const QUIZ_TITLE = "WBP_QuizUI_C.WidgetTree.furigana_quizTitle.WidgetTree.Text";
-const QUIZ_RESULT = "WBP_QuizCorrect_C.WidgetTree.furiganaPanel_correct.WBP_FuriganaLTTextBox_C.WidgetTree.Text";
-const QUIZ_QUESTION = "WBP_QuizUI_C.WidgetTree.furiganaPanel_quizText.WBP_FuriganaRichTextBox_C.WidgetTree.richText";
+// (segments, partial reveals) are dropped, and a block identical to the last one sent for the same
+// widget path (e.g. the pause label on every conversation) is skipped.
+// Everything set until the UI stops updating is sent as one message.
 const pending = new Map();
+const lastBlock = new Map();
 let pendingTimer = null;
 
 function collect(ctx, s) {
-    if (s === "") return;
+    if (NUMERIC.test(s) === true) return;
     let values = pending.get(ctx);
     if (values === undefined) {
         values = new Set();
@@ -66,9 +80,11 @@ function flush() {
     const blocks = [];
     for (const [ctx, values] of pending) {
         const all = [...values];
-        const lines = all.filter(s => all.some(other => other !== s && other.includes(s)) === false);
-        if (ctx.endsWith(QUIZ_TITLE) === true) blocks.unshift(lines.join("\n"));
-        else blocks.push(lines.join("\n"));
+        const block = all.filter(s => all.some(other => other !== s && other.includes(s)) === false).join("\n");
+        if (lastBlock.get(ctx) === block || blocks.includes(block) === true) continue;
+        lastBlock.set(ctx, block);
+        if (ctx.endsWith(QUIZ_TITLE) === true) blocks.unshift(block);
+        else blocks.push(block);
     }
     pending.clear();
     if (blocks.length !== 0) handlerLine(blocks.join("\n\n"));
@@ -77,27 +93,36 @@ function flush() {
 let lastName = "";
 let lastSubtitle = "";
 
+function onText(ctx, raw) {
+    // talk window: the name is only set when the speaker changes; the line is set once, fully revealed
+    if (ctx.endsWith(TALK_NAME) === true) {
+        lastName = raw;
+        return;
+    }
+    if (IGNORED.some(x => ctx.includes(x)) === true) return;
+
+    const s = clean(raw);
+    if (s === "") return;
+    if (ctx.endsWith(TALK_TEXT) === true) {
+        handlerLine(lastName === "" ? s : lastName + "\n" + s);
+    }
+    // cutscene subtitles: one full line per call
+    else if (ctx.endsWith(SUBTITLE) === true) {
+        if (s === lastSubtitle) return;
+        lastSubtitle = s;
+        handlerLine(s);
+    }
+    else {
+        collect(ctx, s);
+    }
+}
+
 UE.setHook("/Script/L5LT_UE.UITextBase:SetText", {
     onEnter(args) {
         this.thiz = args[0];
     },
     onLeave() {
-        const ctx = getObjectFullName(this.thiz);
-
-        // talk window: the name is only set when the speaker changes; the line is set once, fully revealed
-        if (ctx.endsWith("TalkWindowView.WidgetTree.NameText") === true) {
-            lastName = readUIText(this.thiz);
-        }
-        else if (ctx.endsWith("TalkWindowView.WidgetTree.TalkText") === true) {
-            const s = clean(readUIText(this.thiz));
-            if (s === "") return;
-            handlerLine(lastName === "" ? s : lastName + "\n" + s);
-        }
-        // puzzle title, puzzle result (correct / incorrect)
-        else if (ctx.endsWith(QUIZ_TITLE) === true || ctx.endsWith(QUIZ_RESULT) === true) {
-            collect(ctx, clean(readUIText(this.thiz)));
-        }
-        // else console.warn(JSON.stringify(ctx) + " " + JSON.stringify(readUIText(this.thiz)));
+        onText(getObjectFullName(this.thiz), readUIText(this.thiz));
     }
 });
 
@@ -106,19 +131,6 @@ UE.setHook("/Script/UMG.RichTextBlock:SetText", {
         this.thiz = args[0];
     },
     onLeave() {
-        const ctx = getObjectFullName(this.thiz);
-
-        // cutscene subtitles: one full line per call
-        if (ctx.endsWith("CutsceneSubtitles.WidgetTree.furiganaTextPanel.WBP_FuriganaRichTextBox_C.WidgetTree.richText") === true) {
-            const s = clean(readFText(this.thiz.add(OFFSET_TEXT)));
-            if (s === "" || s === lastSubtitle) return;
-            lastSubtitle = s;
-            handlerLine(s);
-        }
-        // puzzle question
-        else if (ctx.endsWith(QUIZ_QUESTION) === true) {
-            collect(ctx, clean(readFText(this.thiz.add(OFFSET_TEXT))));
-        }
-        // else console.warn(JSON.stringify(ctx) + " " + JSON.stringify(readFText(this.thiz.add(OFFSET_TEXT))));
+        onText(getObjectFullName(this.thiz), readFText(this.thiz.add(OFFSET_TEXT)));
     }
 });
