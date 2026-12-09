@@ -37,17 +37,11 @@ function clean(text) {
 }
 
 function readText(pointer) {
-    if (pointer.isNull()) return null;
-    const range = Process.findRangeByAddress(pointer);
-    if (!range || range.protection[0] !== 'r') return null;
-    const size = Math.min(8192, range.base.add(range.size).sub(pointer).toUInt32());
-    const bytes = new Uint8Array(pointer.readByteArray(size));
-    const end = bytes.indexOf(0);
-    if (end <= 0) return null;
+    if (pointer.compare(0x10000) < 0 || pointer.readU8() === 0) return null;
     try {
-        return pointer.readUtf8String(end);
+        return pointer.readUtf8String();
     } catch (_) {
-        return pointer.readShiftJisString(end);
+        return pointer.readShiftJisString();
     }
 }
 
