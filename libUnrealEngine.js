@@ -499,6 +499,17 @@ function getAllFunctions() {
 function getUnrealOffsetAndSize() {
     const GUObjectArray0 = GUObjectArray.readPointer().readPointer();
     const GUObjectItemSize = (function () {
+        // items whose objects have InternalIndex 1 and 2
+        for (let i = 2; i < 8; i++) {
+            try {
+                const size = i * POINTER_SIZE;
+                if (GUObjectArray0.add(size).readPointer().add(OFFSET_ID).readU32() === 1
+                    && GUObjectArray0.add(size * 2).readPointer().add(OFFSET_ID).readU32() === 2) {
+                    return size;
+                }
+            }
+            catch { };
+        }
         // begin at 0x10
         for (let i = 2; ; i++) {
             const ptr1 = GUObjectArray0.add(i * POINTER_SIZE);
@@ -832,10 +843,93 @@ char* scan(char* begin, const int size, const char* v) {
         globalThis.GUObjectArray = pGUObjectArray;
         return [FNamePool, pGUObjectArray, _getNameByIndex];
     }
+    else if (FNamePool !== null) {
+        const pGUObjectArray = getGUObjectArrayByObject0(ranges, FNamePool);
+        if (pGUObjectArray !== null) {
+            return [FNamePool, pGUObjectArray, _getNameByIndex];
+        }
+    }
     else if (FNamePool === null) {
         return getGUObjectArrayAndFNamePool_below423(ranges, GUObjectArray);
     }
     throw new Error("[Init Error] GUObjectArray: " + GUObjectArray + ' FNamePool: ' + FNamePool);
+}
+
+/**
+ * Fallback for UE5 builds whose FUObjectItem does not start with Object
+ * (e.g. FlagsAndRefCount, Object, SerialNumber): chunks still begin with the 0x10000 header,
+ * but item0.Object is found at a small offset. Chunk pointers are rebased onto the Object field,
+ * so `chunk + i * GUObjectItemSize` reads object i like on older builds.
+ * @param {RangeDetails[]} ranges 
+ * @param {NativePointer} FNamePool 
+ * @returns {NativePointer | null} GUObjectArray-compatible pointer (-> chunk table -> chunks)
+ */
+function getGUObjectArrayByObject0(ranges, FNamePool) {
+    const ELEMENTS_PER_CHUNK = 0x10000;
+    function isObject0(uObject) {
+        if (uObject.add(OFFSET_ID).readU32() !== 0) return false;
+        const nameIndex = uObject.add(OFFSET_NAME).readU32();
+        const entry = FNamePool.add((nameIndex >> 0x10) * POINTER_SIZE).readPointer().add((nameIndex & 0xFFFF) << 1);
+        const header = entry.readU16();
+        return (header & 1) === 0 && entry.add(2).readCString(header >> 6) === '/Script/CoreUObject';
+    }
+
+    const chunkRanges = ranges.filter(range => {
+        try { return range.base.readU64().toNumber() === ELEMENTS_PER_CHUNK; }
+        catch { return false; }
+    });
+
+    let chunk0 = null, itemSize = 0, objectOffset = 0;
+    for (let i = 0; i < chunkRanges.length && chunk0 === null; i++) {
+        for (let h = POINTER_SIZE; h <= 4 * POINTER_SIZE && chunk0 === null; h += POINTER_SIZE) {
+            const base = chunkRanges[i].base.add(h);
+            try {
+                if (isObject0(base.readPointer()) === false) continue;
+            }
+            catch { continue; }
+            for (let size = 2 * POINTER_SIZE; size <= 8 * POINTER_SIZE; size += POINTER_SIZE) {
+                try {
+                    if (base.add(size).readPointer().add(OFFSET_ID).readU32() === 1
+                        && base.add(size * 2).readPointer().add(OFFSET_ID).readU32() === 2) {
+                        chunk0 = base;
+                        itemSize = size;
+                        objectOffset = h;
+                        break;
+                    }
+                }
+                catch { }
+            }
+        }
+    }
+    if (chunk0 === null) return null;
+
+    const chunks = [chunk0];
+    for (let i = 0; i < chunkRanges.length; i++) {
+        const base = chunkRanges[i].base.add(objectOffset);
+        if (base.equals(chunk0) === true) continue;
+        for (let j = 0; j < 16; j++) {
+            try {
+                const uObject = base.add(j * itemSize).readPointer();
+                if (uObject.isNull() === true) continue;
+                const id = uObject.add(OFFSET_ID).readU32();
+                if (id % ELEMENTS_PER_CHUNK === j && id >= ELEMENTS_PER_CHUNK) {
+                    chunks[id / ELEMENTS_PER_CHUNK | 0] = base;
+                }
+            }
+            catch { }
+            break;
+        }
+    }
+
+    const fake = Memory.alloc(Process.pageSize);
+    const table = fake.add(POINTER_SIZE);
+    fake.writePointer(table);
+    for (let i = 0; i < chunks.length && chunks[i] !== undefined; i++) {
+        table.add(i * POINTER_SIZE).writePointer(chunks[i]);
+    }
+    globalThis.GUObjectArray = fake;
+    console.warn('Fake GUObjectArray (object0): ' + fake + ' chunks: ' + chunks.join(', '));
+    return fake;
 }
 
 module.exports = exports = {
