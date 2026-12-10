@@ -18,15 +18,23 @@ const OFFSET_CUSTOM_TEXT = 0x350;
 // UTextBlock / URichTextBlock -> Text (FText)
 const OFFSET_TEXT = 0x1a0;
 // FText -> ITextData: display FString { TCHAR* Data; int32 Num (incl. null); int32 Max } at +0x20
+// (UE5 layout; libUnrealEngine's readFTextString() hardcodes UE4 ITextData offsets, so it is not used here)
 const OFFSET_TEXTDATA_STRING = 0x20;
 
 function readFText(address) {
-    const textData = address.readPointer();
-    if (textData.isNull() === true) return "";
-    const data = textData.add(OFFSET_TEXTDATA_STRING).readPointer();
-    const num = textData.add(OFFSET_TEXTDATA_STRING + 8).readS32();
-    if (data.isNull() === true || num <= 1) return "";
-    return data.readUtf16String(num - 1);
+    try {
+        const textData = address.readPointer();
+        if (textData.isNull() === true) return "";
+        const fstr = textData.add(OFFSET_TEXTDATA_STRING);
+        const data = fstr.readPointer();
+        const num = fstr.add(Process.pointerSize).readS32();
+        if (data.isNull() === true || num <= 1) return "";
+        return data.readUtf16String(num - 1);
+    }
+    catch {
+        // ITextData subclass without an FString at +0x20
+        return "";
+    }
 }
 
 function readUIText(uiText) {
@@ -34,12 +42,17 @@ function readUIText(uiText) {
     return customText.isNull() === true ? "" : readFText(customText.add(OFFSET_TEXT));
 }
 
-// <ruby text="furigana">base</> -> base; <text_align text="..."/> -> text; drop <img/> and other tags
+function readRichText(richText) {
+    return readFText(richText.add(OFFSET_TEXT));
+}
+
+const ENTITIES = { quot: "\"", lt: "<", gt: ">", amp: "&" };
+
+// <text_align text="..."/> -> text; <ruby text="furigana">base</> -> base; drop <img/> and other tags
 function clean(s) {
-    return s.replace(/<ruby[^>]*>(.*?)<\/>/g, "$1")
-        .replace(/<text_align text="([^"]*)"[^>]*\/>/g, "$1")
+    return s.replace(/<text_align text="([^"]*)"[^>]*\/>/g, "$1")
         .replace(/<[^>]*>/g, "")
-        .replace(/&quot;/g, "\"").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&")
+        .replace(/&(quot|lt|gt|amp);/g, (_, e) => ENTITIES[e])
         .trim();
 }
 
@@ -54,7 +67,7 @@ const IGNORED = [
     ".WidgetTree.UIText_Auto", ".WidgetTree.UIText_Pause", ".WidgetTree.UIText_GuidePause",
     ".WidgetTree.UIText_Log", ".WidgetTree.UIText_Skip", ".WidgetTree.UIText_QuickSave",
 ];
-const NUMERIC = /^[\s\d０-９.,:：\/／%％+\-×]*$/;
+const NUMERIC = /^[\s\d０-９.,:：\/／%％+\-×]+$/;
 
 // All other UI text (puzzles, hints, menus, dialogs, locations, quest/journal entries) is collected:
 // widgets set a block one line at a time, furigana text boxes reveal a line in segments
@@ -62,10 +75,24 @@ const NUMERIC = /^[\s\d０-９.,:：\/／%％+\-×]*$/;
 // Distinct values are collected per widget path; on flush, values contained in another value
 // (segments, partial reveals) are dropped, and a block identical to the last one sent for the same
 // widget path (e.g. the pause label on every conversation) is skipped.
-// Everything set until the UI stops updating is sent as one message.
+// Everything set until the UI stops updating (500 ms) is sent as one message.
 const pending = new Map();
 const lastBlock = new Map();
-let pendingTimer = null;
+
+const flush = trans.send(() => {
+    const blocks = [];
+    for (const [ctx, values] of pending) {
+        const all = [...values];
+        const block = all.filter(s => all.some(other => other !== s && other.includes(s)) === false).join("\n");
+        if (lastBlock.get(ctx) === block) continue;
+        lastBlock.set(ctx, block);
+        if (blocks.includes(block) === true) continue;
+        if (ctx.endsWith(QUIZ_TITLE) === true) blocks.unshift(block);
+        else blocks.push(block);
+    }
+    pending.clear();
+    return blocks.length !== 0 ? blocks.join("\n\n") : null;
+}, 500);
 
 function collect(ctx, s) {
     if (NUMERIC.test(s) === true) return;
@@ -75,30 +102,14 @@ function collect(ctx, s) {
         pending.set(ctx, values);
     }
     values.add(s);
-
-    clearTimeout(pendingTimer);
-    pendingTimer = setTimeout(flush, 500);
+    flush();
 }
 
-function flush() {
-    pendingTimer = null;
-    const blocks = [];
-    for (const [ctx, values] of pending) {
-        const all = [...values];
-        const block = all.filter(s => all.some(other => other !== s && other.includes(s)) === false).join("\n");
-        if (lastBlock.get(ctx) === block || blocks.includes(block) === true) continue;
-        lastBlock.set(ctx, block);
-        if (ctx.endsWith(QUIZ_TITLE) === true) blocks.unshift(block);
-        else blocks.push(block);
-    }
-    pending.clear();
-    if (blocks.length !== 0) handlerLine(blocks.join("\n\n"));
-}
-
-// name set for the next talk line; null once it has been sent
-let pendingName = null;
+// name set for the next talk line; "" once it has been sent
+let pendingName = "";
 let lastSubtitle = "";
 
+// ctx is already filtered against IGNORED (hookSetText)
 function onText(ctx, raw) {
     // talk window: the name is set when a bubble / speaker starts; each line of the bubble is set
     // once, fully revealed. The name is sent with the first line only.
@@ -106,13 +117,12 @@ function onText(ctx, raw) {
         pendingName = clean(raw);
         return;
     }
-    if (IGNORED.some(x => ctx.includes(x)) === true) return;
 
     const s = clean(raw);
     if (s === "") return;
     if (ctx.endsWith(TALK_TEXT) === true) {
-        handlerLine(pendingName === null || pendingName === "" ? s : pendingName + "\n" + s);
-        pendingName = null;
+        handlerLine(pendingName === "" ? s : pendingName + "\n" + s);
+        pendingName = "";
     }
     // cutscene subtitles: one full line per call
     else if (ctx.endsWith(SUBTITLE) === true) {
@@ -125,20 +135,19 @@ function onText(ctx, raw) {
     }
 }
 
-UE.setHook("/Script/L5LT_UE.UITextBase:SetText", {
-    onEnter(args) {
-        this.thiz = args[0];
-    },
-    onLeave() {
-        onText(getObjectFullName(this.thiz), readUIText(this.thiz));
-    }
-});
+function hookSetText(fnName, readText) {
+    UE.setHook(fnName, {
+        onEnter(args) {
+            this.thiz = args[0];
+        },
+        onLeave() {
+            const ctx = getObjectFullName(this.thiz);
+            // skip ignored widgets before reading their text
+            if (IGNORED.some(x => ctx.includes(x)) === true) return;
+            onText(ctx, readText(this.thiz));
+        }
+    });
+}
 
-UE.setHook("/Script/UMG.RichTextBlock:SetText", {
-    onEnter(args) {
-        this.thiz = args[0];
-    },
-    onLeave() {
-        onText(getObjectFullName(this.thiz), readFText(this.thiz.add(OFFSET_TEXT)));
-    }
-});
+hookSetText("/Script/L5LT_UE.UITextBase:SetText", readUIText);
+hookSetText("/Script/UMG.RichTextBlock:SetText", readRichText);

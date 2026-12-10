@@ -428,29 +428,45 @@ function _getNameByIndex(nameIndex) {
     const cache = cacheObjectName[nameIndex];
     if (cache !== undefined) return cache;
 
-    const blockIndex = nameIndex >> 0x10;
-    const offset = (nameIndex & 0xFFFF) << 1;
+    const name = readFName(FNamePool, nameIndex, 250);
+    cacheObjectName[nameIndex] = name === null ? 'None' : name;
+    return cacheObjectName[nameIndex];
+}
 
-    const address = FNamePool.add(blockIndex * POINTER_SIZE).readPointer().add(offset);
-    const FName = address.readU16();
-    const length = FName >> 6;
-    const isWide = FName & 1;
+/**
+ * Decode an FNamePool (UE4.23+) entry without touching module state (usable during init).
+ * @param {NativePointer} pool FNamePool
+ * @param {number} nameIndex
+ * @param {number} maxLength exclusive upper bound; the string is not read when the entry is longer
+ * @returns {string | null} null for an empty, oversized or unmapped entry
+ */
+function readFName(pool, nameIndex, maxLength) {
+    const block = pool.add((nameIndex >>> 0x10) * POINTER_SIZE).readPointer();
+    if (block.isNull() === true) return null;
 
-    let name;
-    if (length > 0 && length < 250) {
-        if (isWide === 1) {
-            name = address.add(2).readUtf16String(length);
+    const entry = block.add((nameIndex & 0xFFFF) << 1);
+    const header = entry.readU16();
+    const length = header >> 6;
+    if (length === 0 || length >= maxLength) return null;
+    return (header & 1) === 1 ? entry.add(2).readUtf16String(length) : entry.add(2).readCString(length);
+}
+
+/**
+ * Item size of a FUObjectItem chunk, detected from the objects with InternalIndex 1 and 2.
+ * @param {NativePointer} base address of item0.Object
+ * @returns {number} 0 if not found
+ */
+function findGUObjectItemSize(base) {
+    for (let size = 2 * POINTER_SIZE; size <= 8 * POINTER_SIZE; size += POINTER_SIZE) {
+        try {
+            if (getObjectId(base.add(size).readPointer()) === 1
+                && getObjectId(base.add(size * 2).readPointer()) === 2) {
+                return size;
+            }
         }
-        else {
-            name = address.add(2).readCString(length);
-        }
+        catch { }
     }
-    else {
-        name = 'None';
-    }
-
-    cacheObjectName[nameIndex] = name;
-    return name;
+    return 0;
 }
 
 function getAllFunctions() {
@@ -499,17 +515,8 @@ function getAllFunctions() {
 function getUnrealOffsetAndSize() {
     const GUObjectArray0 = GUObjectArray.readPointer().readPointer();
     const GUObjectItemSize = (function () {
-        // items whose objects have InternalIndex 1 and 2
-        for (let i = 2; i < 8; i++) {
-            try {
-                const size = i * POINTER_SIZE;
-                if (GUObjectArray0.add(size).readPointer().add(OFFSET_ID).readU32() === 1
-                    && GUObjectArray0.add(size * 2).readPointer().add(OFFSET_ID).readU32() === 2) {
-                    return size;
-                }
-            }
-            catch { };
-        }
+        const size = findGUObjectItemSize(GUObjectArray0);
+        if (size !== 0) return size;
         // begin at 0x10
         for (let i = 2; ; i++) {
             const ptr1 = GUObjectArray0.add(i * POINTER_SIZE);
@@ -734,6 +741,8 @@ char* scan(char* begin, const int size, const char* v) {
     let rangeFNamePool;
     const scan = new NativeFunction(c.scan, 'pointer', ['pointer', 'uint', 'pointer']);
     const ranges = Process.enumerateRanges('rw-');
+    // candidate FUObjectItem chunks (0x10000 header, large enough for a chunk), for getGUObjectArrayByObject0
+    const chunkRanges = [];
     for (let i = 0; i < ranges.length; i++) {
         try {
             const address = ranges[i].base;
@@ -770,6 +779,7 @@ char* scan(char* begin, const int size, const char* v) {
                 }
             }
             else if (GUObjectArray === null && sig === 0x10000) {
+                if (ranges[i].size >= 0x10000 * 2 * POINTER_SIZE) chunkRanges.push(ranges[i]);
                 const temp = address.add(POINTER_SIZE);
                 try {
                     if (temp.readPointer().add(POINTER_SIZE).readU32() === 1 /* ObjectFlags */) {
@@ -844,12 +854,12 @@ char* scan(char* begin, const int size, const char* v) {
         return [FNamePool, pGUObjectArray, _getNameByIndex];
     }
     else if (FNamePool !== null) {
-        const pGUObjectArray = getGUObjectArrayByObject0(ranges, FNamePool);
+        const pGUObjectArray = getGUObjectArrayByObject0(chunkRanges, FNamePool);
         if (pGUObjectArray !== null) {
             return [FNamePool, pGUObjectArray, _getNameByIndex];
         }
     }
-    else if (FNamePool === null) {
+    else {
         return getGUObjectArrayAndFNamePool_below423(ranges, GUObjectArray);
     }
     throw new Error("[Init Error] GUObjectArray: " + GUObjectArray + ' FNamePool: ' + FNamePool);
@@ -860,60 +870,51 @@ char* scan(char* begin, const int size, const char* v) {
  * (e.g. FlagsAndRefCount, Object, SerialNumber): chunks still begin with the 0x10000 header,
  * but item0.Object is found at a small offset. Chunk pointers are rebased onto the Object field,
  * so `chunk + i * GUObjectItemSize` reads object i like on older builds.
- * @param {RangeDetails[]} ranges 
- * @param {NativePointer} FNamePool 
+ * @param {RangeDetails[]} chunkRanges rw- ranges starting with the 0x10000 header
+ * @param {NativePointer} FNamePool
  * @returns {NativePointer | null} GUObjectArray-compatible pointer (-> chunk table -> chunks)
  */
-function getGUObjectArrayByObject0(ranges, FNamePool) {
+function getGUObjectArrayByObject0(chunkRanges, FNamePool) {
     const ELEMENTS_PER_CHUNK = 0x10000;
     function isObject0(uObject) {
-        if (uObject.add(OFFSET_ID).readU32() !== 0) return false;
-        const nameIndex = uObject.add(OFFSET_NAME).readU32();
-        const entry = FNamePool.add((nameIndex >> 0x10) * POINTER_SIZE).readPointer().add((nameIndex & 0xFFFF) << 1);
-        const header = entry.readU16();
-        return (header & 1) === 0 && entry.add(2).readCString(header >> 6) === '/Script/CoreUObject';
+        if (uObject.isNull() === true || getObjectId(uObject) !== 0) return false;
+        // '/Script/CoreUObject'.length === 19: longer entries are rejected before reading
+        return readFName(FNamePool, uObject.add(OFFSET_NAME).readU32(), 20) === '/Script/CoreUObject';
     }
-
-    const chunkRanges = ranges.filter(range => {
-        try { return range.base.readU64().toNumber() === ELEMENTS_PER_CHUNK; }
-        catch { return false; }
-    });
-
-    let chunk0 = null, itemSize = 0, objectOffset = 0;
-    for (let i = 0; i < chunkRanges.length && chunk0 === null; i++) {
-        for (let h = POINTER_SIZE; h <= 4 * POINTER_SIZE && chunk0 === null; h += POINTER_SIZE) {
-            const base = chunkRanges[i].base.add(h);
-            try {
-                if (isObject0(base.readPointer()) === false) continue;
-            }
-            catch { continue; }
-            for (let size = 2 * POINTER_SIZE; size <= 8 * POINTER_SIZE; size += POINTER_SIZE) {
+    function findChunk0() {
+        for (const range of chunkRanges) {
+            for (let h = POINTER_SIZE; h <= 4 * POINTER_SIZE; h += POINTER_SIZE) {
+                const base = range.base.add(h);
                 try {
-                    if (base.add(size).readPointer().add(OFFSET_ID).readU32() === 1
-                        && base.add(size * 2).readPointer().add(OFFSET_ID).readU32() === 2) {
-                        chunk0 = base;
-                        itemSize = size;
-                        objectOffset = h;
-                        break;
-                    }
+                    if (isObject0(base.readPointer()) === false) continue;
                 }
-                catch { }
+                catch { continue; }
+                const itemSize = findGUObjectItemSize(base);
+                if (itemSize !== 0) return { base, itemSize, objectOffset: h };
             }
         }
+        return null;
     }
-    if (chunk0 === null) return null;
 
+    const found = findChunk0();
+    if (found === null) return null;
+    const { base: chunk0, itemSize, objectOffset } = found;
+
+    // fake page: [table pointer][chunk0..chunkN][NULL]
+    const maxChunks = Process.pageSize / POINTER_SIZE - 2;
     const chunks = [chunk0];
-    for (let i = 0; i < chunkRanges.length; i++) {
-        const base = chunkRanges[i].base.add(objectOffset);
-        if (base.equals(chunk0) === true) continue;
-        for (let j = 0; j < 16; j++) {
+    for (const range of chunkRanges) {
+        const base = range.base.add(objectOffset);
+        if (base.equals(chunk0) === true || range.size < ELEMENTS_PER_CHUNK * itemSize) continue;
+        // the first live slot identifies the chunk index (leading slots may have been freed by GC)
+        for (let j = 0; j < ELEMENTS_PER_CHUNK; j++) {
             try {
                 const uObject = base.add(j * itemSize).readPointer();
                 if (uObject.isNull() === true) continue;
-                const id = uObject.add(OFFSET_ID).readU32();
-                if (id % ELEMENTS_PER_CHUNK === j && id >= ELEMENTS_PER_CHUNK) {
-                    chunks[id / ELEMENTS_PER_CHUNK | 0] = base;
+                const id = getObjectId(uObject);
+                const index = id / ELEMENTS_PER_CHUNK | 0;
+                if (id % ELEMENTS_PER_CHUNK === j && index !== 0 && index < maxChunks) {
+                    chunks[index] = base;
                 }
             }
             catch { }
@@ -924,11 +925,13 @@ function getGUObjectArrayByObject0(ranges, FNamePool) {
     const fake = Memory.alloc(Process.pageSize);
     const table = fake.add(POINTER_SIZE);
     fake.writePointer(table);
-    for (let i = 0; i < chunks.length && chunks[i] !== undefined; i++) {
-        table.add(i * POINTER_SIZE).writePointer(chunks[i]);
+    const written = chunks.filter(chunk => chunk !== undefined);
+    for (let i = 0; i < written.length; i++) {
+        table.add(i * POINTER_SIZE).writePointer(written[i]);
     }
+    table.add(written.length * POINTER_SIZE).writePointer(NULL);
     globalThis.GUObjectArray = fake;
-    console.warn('Fake GUObjectArray (object0): ' + fake + ' chunks: ' + chunks.join(', '));
+    console.warn('Fake GUObjectArray (object0): ' + fake + ' chunks: ' + written.join(', '));
     return fake;
 }
 
