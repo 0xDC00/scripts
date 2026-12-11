@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         [01007FF023A0E000] Hakuouki Ibun Berezinskii no Majo
-// @version      1.0.0
+// @version      1.0.1
 // @author       GO123
 // @description  Yuzu
 // * Unity
