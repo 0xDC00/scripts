@@ -10,30 +10,18 @@ const gameVer = '1.0.0';
 
 const { setHook } = require('./libYuzu.js');
 
-function makeBatchHandler(delay) {
-    const send = trans.send((s) => s, delay);
-    return function (regs, index, hookname) {
-        const text = handler(regs, index, hookname);
-        if (text) send(text);
-    };
-}
-
-const mainHandler = makeBatchHandler('200+');
-const choiceHandler = makeBatchHandler('200+');
+const mainHandler = trans.send(handler, '200+');
+const choiceHandler = trans.send(handler, '200+');
 
 const dict = { word: '', meaning: '' };
 let lastDict = '';
-let lastDictTime = 0;
 
 const flushDict = trans.send(() => {
     const text = [dict.word, dict.meaning].filter(Boolean).join('\n');
     dict.word = '';
     dict.meaning = '';
-    if (!text) return null;
-    const now = Date.now();
-    if (text === lastDict && now - lastDictTime < 1500) return null;
+    if (!text || text === lastDict) return null;
     lastDict = text;
-    lastDictTime = now;
     return text;
 }, 200);
 
@@ -70,5 +58,7 @@ function handler(regs, index, hookname) {
     // console.log(hexdump(address, { header: false, ansi: false, length: 0x50 }));
     if (address.isNull() || address.readU8() === 0) return null;
     const s = clean(address.readUtf8String());
-    return s || null;
+    if (!s) return null;
+    if (hookname !== 'word' && hookname !== 'meaning') lastDict = '';
+    return s;
 }
