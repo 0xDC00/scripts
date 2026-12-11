@@ -49,13 +49,7 @@ tryGetAslrOffset();
 
 function findPrologueStart(matchAddress, lookbackSize, subRspSig) {
     const subAddress = matchAddress.sub(lookbackSize);
-    let subs;
-    try {
-        subs = Memory.scanSync(subAddress, lookbackSize, subRspSig);
-    } catch (e) {
-        console.log('Scan attempt error:', e.message);
-        return NULL;
-    }
+    const subs = Memory.scanSync(subAddress, lookbackSize, subRspSig);
     for (let i = subs.length - 1; i >= 0; i--) {
         // Verify candidate `sub rsp` decodes cleanly along instruction boundaries to `matchAddress`
         let p = subs[i].address;
