@@ -195,7 +195,6 @@ function getInitializeAddress() {
 
     console.log('Looking for MingW GCC Initialize...');
     MingW: {
-        // const InitializeSig = '4? 5? 4? 5? 4? 5? 4? 5? 5? 5? 5? 5? 4? 81 e? ?? ?? ?? ?? 0f 11 ?? ?? ?? ?? ?? ?? f3 4? 0f 6f ?? 4? 89';
         const InitializeSig = 'C4 C1 7A 6F 3? 4? 89 CB 4? 89 ?6 4? 8D ?? ?? ?? 01 00 00';
         const InitializeSigResults = scanAttempt(__e.base, __e.size, InitializeSig);
         if (InitializeSigResults.length === 0) {
@@ -497,7 +496,7 @@ function getDoJitAddress() {
         }
     }
     else {
-        // Windows MSVC 2022, Eden 0.2.0+ / nightly
+        // Windows MSVC (Clang-CL), Eden 0.2.0+ / nightly
         const RegisterBlockSig4 = 'FF 50 10 48 8B 44 24 ?? 48 83 F8 10 72 ?? 48 8B 4C 24 ?? 48 8D 50 01';
         const RegisterBlockMatches4 = Memory.scanSync(__e.base, __e.size, RegisterBlockSig4);
         if (RegisterBlockMatches4.length > 1) {
@@ -513,10 +512,11 @@ function getDoJitAddress() {
         }
 
         // Windows MingW Clang
-        //                         e8 ba 94 2f 00 48 89 f9 48 89 da 4d 89 f0 e8 54 00 00 00 4c 89 36 4c 89 7e 08 48 83 c7 18 48 8b 03 48 89 44 24 20 48 8b 06 48 89 44 24 28 48 8b 46 08 48 89 44 24 30 48 8d 4c 24 40 4c 8d 44 24 20 48 89 fa e8 de 97 4a 00 // clang 0.0.4-rc3
-        //                         E8 E2 6F E5 01 48 89 F9 48 89 DA 4D 89 F0 E8 54 00 00 00 4C 89 36 4C 89 7E 08 48 83 C7 18 48 8B 03 48 89 44 24 20 48 8B 06 48 89 44 24 28 48 8B 46 08 48 89 44 24 30 48 8D 4C 24 40 4C 8D 44 24 20 48 89 FA E8 1E 07 00 00 48 89 F0 48 83 C4 50 5B 5F 5E 41 5E 41 5F C3 // clang 0.0.4
-        //                         24 B0 00 00 00 48 89 F9 48 89 DA 4D 89 F0 E8 6B 00 00 00 4C 89 36 4C 89 7E 08 48 83 C7 18 48 8B 03 48 89 44 24 30 48 8B 06 48 89 44 24 38 48 8B 46 08 48 89 44 24 40 48 8D 54 24 50 4C 8D 44 24 30 48 89 F9 E8 45 09 00 00 48 89 F0 48 83 C4 60 5B 5F 5E 41 5E 41 5F C3 // clang 0.1.0 truncated
-        //                         e8 ?? ?? ?? ?? 4? 89 f9 4? 89 da 4? 89 f0 e8 ?? ?? ?? ?? 4? 89 36 4? 89 7e 08 4? 83 c7 ?? 4? 8b 03 4? 89 44 ?? ?? 4? 8b 06 4? 89 44 ?? ?? 4? 8b 46 08 4? 89 44 ?? ?? 4? 8d ?? ?4 40 4? 8d ?? ?4 20 4? 89 fa e8 // clang 0.0.4-rc3 frida
+        //                         FF 50 18 48 8B 4C 24 20 48 8D 44 24 30 48 39 C1 74 05 E8 82 62 E4 01 48 89 F9 48 89 DA 4D 89 F0 E8 54 00 00 00 4C 89 36 4C 89 7E 08 // clang 0.0.4-rc3
+        //                         FF 50 18 48 8B 4C 24 20 48 8D 44 24 30 48 39 C1 74 05 E8 E2 6F E5 01 48 89 F9 48 89 DA 4D 89 F0 E8 54 00 00 00 4C 89 36 4C 89 7E 08 // clang 0.0.4
+        //                         FF 50 18 48 8B 4C 24 20 48 8D 44 24 30 48 39 C1 74 05 E8 C2 43 68 01 48 89 F9 48 89 DA 4D 89 F0 E8 54 00 00 00 4C 89 36 4C 89 7E 08 // clang 0.1.0
+        //                         FF 50 18 48 8B 4C 24 20 48 8D 44 24 30 48 39 C1 74 05 E8 52 5E 33 01 48 89 F9 48 89 DA 4D 89 F0 E8 54 00 00 00 4C 89 36 4C 89 7E 08 // clang 0.2.1
+        //                         FF 50 18 48 8B 4C 24 48 48 8D 44 24 58 48 39 C1 74 05 E8 5D 01 3F 01 48 89 F9 48 89 DA 4D 89 F0 E8 CF 01 00 00 4C 89 36 4C 89 7E 08 // clang a5ddb07dd1
         const RegisterBlockSig3 = 'FF 50 18 48 8B 4C 24 ?? 48 8D 44 24 ?? 48 39 C1 74 05 E8 ?? ?? ?? ?? 48 89 F9 48 89 DA 4D 89 F0 E8 ?? ?? ?? ?? 4C 89 36 4C 89 7E 08';
         const RegisterBlockMatches3 = Memory.scanSync(__e.base, __e.size, RegisterBlockSig3);
         if (RegisterBlockMatches3.length > 1) {
