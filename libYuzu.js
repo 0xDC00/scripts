@@ -504,7 +504,7 @@ function getDoJitAddress() {
     }
     else {
         // Windows MSVC 2022, Eden 0.2.0+ / nightly
-        const RegisterBlockSig4 = '4D 89 CE 4C 89 C3 48 89 D6 48 89 CF 48 8B 01 48 8D 54 24 ?? FF 50 10 48 8B 44 24 ?? 48 83 F8 10';
+        const RegisterBlockSig4 = 'FF 50 10 48 8B 44 24 ?? 48 83 F8 10 72 ?? 48 8B 4C 24 ?? 48 8D 50 01';
         const RegisterBlockMatches4 = Memory.scanSync(__e.base, __e.size, RegisterBlockSig4);
         if (RegisterBlockMatches4.length > 1) {
             console.warn(RegisterBlockMatches4.length, 'signature matches found?');
