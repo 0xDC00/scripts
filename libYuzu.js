@@ -225,19 +225,30 @@ function getInitializeAddress() {
 
     console.log('Looking for MingW Clang initialize...');
     MingWClang: {
-        const InitializeSig = '41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC ?? 00 00 00 4C 89 ?? ?? ?? ?? ?? ?? 4? 89 ?? 4? 89 C? 8B BC 24 ?? 01 00 00';
+        const InitializeSig = 'BD 01 08 01 00'; // what
         const InitializeSigResults = scanAttempt(__e.base, __e.size, InitializeSig);
         if (InitializeSigResults.length === 0) {
             // console.log('Failed to find MingW Clang Initialize');
         } else {
-            InitializeSigResults.length > 1 && console.warn(InitializeSigResults.length, 'signature matches found?');
+            // InitializeSigResults.length > 1 && console.warn(InitializeSigResults.length, 'signature matches found?');
+            // if (InitializeSigResults.length > 1) {
+                // console.warn(JSON.stringify(InitializeSigResults, null, 2));
+            // }
             const InitializeAddress = InitializeSigResults[0].address;
             console.log('MingW Clang KPRocess Initialize:', InitializeAddress);
-            InitializeStartAddress = InitializeAddress;
-            // +0x13: `4C 89 4C 24 ..` spills user_caps (r9) -> params is r8 (arg 2);
-            // `4C 89 CE` moves res_limit (r9) -> params is rdx (arg 1).
-            CreateProcessParameterArg = InitializeAddress.add(0x15).readU8() === 0x4c ? 2 : 1;
-            return { InitializeStartAddress, CreateProcessParameterArg };
+            const lookbackSize = 0x100;
+            const subAddress = InitializeAddress.sub(lookbackSize);
+            const subResults = scanAttempt(subAddress, lookbackSize, '4? 5? 4? 5? 4?');
+            if (subResults.length === 0) {
+                console.warn('Failed to find MingW Clang Initialize start');
+            } else {
+                InitializeStartAddress = subResults[subResults.length - 1].address;
+                // nightly spills user_caps (r9) via `4C 89 4C 24` -> params is r8 (arg 2);
+                // <= 0.2.1 moves res_limit (r9) via `4C 89 CE` -> params is rdx (arg 1).
+                const prologueSize = InitializeAddress.sub(InitializeStartAddress).toUInt32();
+                CreateProcessParameterArg = scanAttempt(InitializeStartAddress, prologueSize, '4C 89 4C 24').length !== 0 ? 2 : 1;
+                return { InitializeStartAddress, CreateProcessParameterArg };
+            }
         }
     }
 
