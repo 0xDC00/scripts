@@ -47,6 +47,48 @@ const titleIdToHooks = new Map();
 
 tryGetAslrOffset();
 
+function findPrologueStart(matchAddress, lookbackSize, subRspSig) {
+    const subAddress = matchAddress.sub(lookbackSize);
+    let subs;
+    try {
+        subs = Memory.scanSync(subAddress, lookbackSize, subRspSig);
+    } catch (e) {
+        console.log('Scan attempt error:', e.message);
+        return NULL;
+    }
+    for (let i = subs.length - 1; i >= 0; i--) {
+        // Verify candidate `sub rsp` decodes cleanly along instruction boundaries to `matchAddress`
+        let p = subs[i].address;
+        try {
+            while (p.compare(matchAddress) < 0) {
+                p = Instruction.parse(p).next;
+            }
+        } catch (e) {
+            continue;
+        }
+        if (!p.equals(matchAddress)) {
+            continue;
+        }
+        let startAddress = subs[i].address;
+        const seen = new Set();
+        for (let j = 0; j < 8; j++) {
+            const b1 = startAddress.sub(1).readU8();
+            const b2 = startAddress.sub(2).readU8();
+            if (b2 === 0x41 && b1 >= 0x54 && b1 <= 0x57 && !seen.has(0x100 | b1)) {
+                seen.add(0x100 | b1);
+                startAddress = startAddress.sub(2);
+            } else if ((b1 === 0x53 || (b1 >= 0x55 && b1 <= 0x57)) && !seen.has(b1)) {
+                seen.add(b1);
+                startAddress = startAddress.sub(1);
+            } else {
+                break;
+            }
+        }
+        return startAddress;
+    }
+    return NULL;
+}
+
 function getInitializeAddress() {
     function scanAttempt(address, size, pattern) {
         try {
@@ -125,7 +167,7 @@ function getInitializeAddress() {
 
     console.log('Looking for MSVC Initialize...');
     MSVC: {
-        const InitializeSig = '4C 89 4D 18 4C 89 C7 48 89 D6 49 89 CE 44 8B BD D8 00 00 00 48 8B 9D D0 00 00 00';
+        const InitializeSig = '8B B? ?? ?? 00 00 4? 8B ?D ?? ?? 00 00 4? 89 ?9 E8 ?? ?? 00 00';
         const InitializeSigResults = scanAttempt(__e.base, __e.size, InitializeSig);
         if (InitializeSigResults.length === 0) {
             // console.log('Failed to find MSVC Initialize');
@@ -148,7 +190,10 @@ function getInitializeAddress() {
                     }
                 }
                 InitializeStartAddress = purgatoryAddress;
-                CreateProcessParameterArg = 2;
+                // <= 0.2.1 spills user_caps (r9) to [rbp+..] via `4C 89 4D`, so params is r8 (arg 2);
+                // nightly adds KernelCore& first, moving params to r9 (arg 3).
+                const prologueSize = InitializeAddress.sub(purgatoryAddress).toUInt32();
+                CreateProcessParameterArg = scanAttempt(purgatoryAddress, prologueSize, '4C 89 4D').length !== 0 ? 2 : 3;
                 return { InitializeStartAddress, CreateProcessParameterArg };
             }
         }
@@ -157,50 +202,42 @@ function getInitializeAddress() {
     console.log('Looking for MingW GCC Initialize...');
     MingW: {
         // const InitializeSig = '4? 5? 4? 5? 4? 5? 4? 5? 5? 5? 5? 5? 4? 81 e? ?? ?? ?? ?? 0f 11 ?? ?? ?? ?? ?? ?? f3 4? 0f 6f ?? 4? 89';
-        const InitializeSig = '6F 30 4? 89 CB 4? 89 D6 4? 8D ?? ?? ?? 01 00 00 4? 89 8C ?? ?? ?? ?? ?? E8';
+        const InitializeSig = 'C4 C1 7A 6F 3? 4? 89 CB 4? 89 ?6 4? 8D ?? ?? ?? 01 00 00';
         const InitializeSigResults = scanAttempt(__e.base, __e.size, InitializeSig);
         if (InitializeSigResults.length === 0) {
             // console.log('Failed to find MingW Initialize');
         } else {
+            InitializeSigResults.length > 1 && console.warn(InitializeSigResults.length, 'signature matches found?');
             const InitializeAddress = InitializeSigResults[0].address;
             console.log('MingW KPRocess Initialize:', InitializeAddress);
-            const lookbackSize = 0x50;
-            const subAddress = InitializeAddress.sub(lookbackSize);
-            const subResults = scanAttempt(subAddress, lookbackSize, '4? 5? 4? 5?');
-            if (subResults.length === 0) {
+            const startAddress = findPrologueStart(InitializeAddress, 0x50, '48 81 EC');
+            if (startAddress.isNull()) {
                 console.warn('Failed to find MingW Initialize start');
             } else {
-                InitializeStartAddress = subResults[subResults.length - 1].address;
-                CreateProcessParameterArg = 1;
+                InitializeStartAddress = startAddress;
+                // 6F 30 loads user_caps from [r8] (params in rdx, arg 1);
+                // 6F 31 loads user_caps from [r9] (params in r8, arg 2).
+                CreateProcessParameterArg = InitializeAddress.add(4).readU8() === 0x31 ? 2 : 1;
                 return { InitializeStartAddress, CreateProcessParameterArg };
             }
         }
     }
 
-
     console.log('Looking for MingW Clang initialize...');
     MingWClang: {
-        const InitializeSig = 'BD 01 08 01 00'; // what
+        const InitializeSig = '41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC ?? 00 00 00 4C 89 ?? ?? ?? ?? ?? ?? 4? 89 ?? 4? 89 C? 8B BC 24 ?? 01 00 00';
         const InitializeSigResults = scanAttempt(__e.base, __e.size, InitializeSig);
         if (InitializeSigResults.length === 0) {
             // console.log('Failed to find MingW Clang Initialize');
         } else {
-            // InitializeSigResults.length > 1 && console.warn(InitializeSigResults.length, 'signature matches found?');
-            // if (InitializeSigResults.length > 1) {
-                // console.warn(JSON.stringify(InitializeSigResults, null, 2));
-            // }
+            InitializeSigResults.length > 1 && console.warn(InitializeSigResults.length, 'signature matches found?');
             const InitializeAddress = InitializeSigResults[0].address;
             console.log('MingW Clang KPRocess Initialize:', InitializeAddress);
-            const lookbackSize = 0x100;
-            const subAddress = InitializeAddress.sub(lookbackSize);
-            const subResults = scanAttempt(subAddress, lookbackSize, '4? 5? 4? 5? 4?');
-            if (subResults.length === 0) {
-                console.warn('Failed to find MingW Clang Initialize start');
-            } else {
-                InitializeStartAddress = subResults[subResults.length - 1].address;
-                CreateProcessParameterArg = 1;
-                return { InitializeStartAddress, CreateProcessParameterArg };
-            }
+            InitializeStartAddress = InitializeAddress;
+            // +0x13: `4C 89 4C 24 ..` spills user_caps (r9) -> params is r8 (arg 2);
+            // `4C 89 CE` moves res_limit (r9) -> params is rdx (arg 1).
+            CreateProcessParameterArg = InitializeAddress.add(0x15).readU8() === 0x4c ? 2 : 1;
+            return { InitializeStartAddress, CreateProcessParameterArg };
         }
     }
 
@@ -271,7 +308,7 @@ function tryGetAslrOffset() {
             // there might be a race condition...
             checkVersionMatch();
 
-            // 1 for MingW, 2 for MSVC
+            // 1 for MingW (<= 0.2.1), 2 for MSVC (<= 0.2.1) / MingW (nightly), 3 for MSVC (nightly)
             const CreateProcessParameter = args[CreateProcessParameterArg];
 
             const textBytes = '41 70 70 6c 69 63 61 74 69 6f 6e 00'; // Application
@@ -455,8 +492,8 @@ function getDoJitAddress() {
         }
     }
     else {
-        // Windows MSVC 2022, Eden 0.2.1
-        const RegisterBlockSig4 = '48 8B ?? 48 89 44 ?? ?? 48 8B ?? 48 89 44 ?? ?? 48 8B ?? ?? 48 89 44 ?? ?? 48 8D 54';
+        // Windows MSVC 2022, Eden 0.2.0+ / nightly
+        const RegisterBlockSig4 = '4D 89 CE 4C 89 C3 48 89 D6 48 89 CF 48 8B 01 48 8D 54 24 ?? FF 50 10 48 8B 44 24 ?? 48 83 F8 10';
         const RegisterBlockMatches4 = Memory.scanSync(__e.base, __e.size, RegisterBlockSig4);
         if (RegisterBlockMatches4.length > 1) {
             console.warn(RegisterBlockMatches4.length, 'signature matches found?');
@@ -464,12 +501,9 @@ function getDoJitAddress() {
         const RegisterBlock4 = RegisterBlockMatches4[0];
         if (RegisterBlock4) {
             console.log('MSVC RegisterBlock4:', RegisterBlock4.address);
-            const beginSubSig1 = 'CC 41 5? 41 5? 5?';
-            const lookbackSize = 0x400;
-            const address = RegisterBlock4.address.sub(lookbackSize);
-            const subs = Memory.scanSync(address, lookbackSize, beginSubSig1);
-            if (subs.length !== 0) {
-                return subs[subs.length - 1].address.add(1);
+            const startAddress = findPrologueStart(RegisterBlock4.address, 0x50, '48 83 EC');
+            if (!startAddress.isNull()) {
+                return startAddress;
             }
         }
 
@@ -478,7 +512,7 @@ function getDoJitAddress() {
         //                         E8 E2 6F E5 01 48 89 F9 48 89 DA 4D 89 F0 E8 54 00 00 00 4C 89 36 4C 89 7E 08 48 83 C7 18 48 8B 03 48 89 44 24 20 48 8B 06 48 89 44 24 28 48 8B 46 08 48 89 44 24 30 48 8D 4C 24 40 4C 8D 44 24 20 48 89 FA E8 1E 07 00 00 48 89 F0 48 83 C4 50 5B 5F 5E 41 5E 41 5F C3 // clang 0.0.4
         //                         24 B0 00 00 00 48 89 F9 48 89 DA 4D 89 F0 E8 6B 00 00 00 4C 89 36 4C 89 7E 08 48 83 C7 18 48 8B 03 48 89 44 24 30 48 8B 06 48 89 44 24 38 48 8B 46 08 48 89 44 24 40 48 8D 54 24 50 4C 8D 44 24 30 48 89 F9 E8 45 09 00 00 48 89 F0 48 83 C4 60 5B 5F 5E 41 5E 41 5F C3 // clang 0.1.0 truncated
         //                         e8 ?? ?? ?? ?? 4? 89 f9 4? 89 da 4? 89 f0 e8 ?? ?? ?? ?? 4? 89 36 4? 89 7e 08 4? 83 c7 ?? 4? 8b 03 4? 89 44 ?? ?? 4? 8b 06 4? 89 44 ?? ?? 4? 8b 46 08 4? 89 44 ?? ?? 4? 8d ?? ?4 40 4? 8d ?? ?4 20 4? 89 fa e8 // clang 0.0.4-rc3 frida
-        const RegisterBlockSig3 = '4? 89 ?? 4? 89 ?? 4? 89 ?? e8 ?? ?? ?? ?? 4? 89 36 4? 89 ?? ?? ?? ?? ?? ?? 4? 8b ?? 4? 89 44';
+        const RegisterBlockSig3 = 'FF 50 18 48 8B 4C 24 ?? 48 8D 44 24 ?? 48 39 C1 74 05 E8 ?? ?? ?? ?? 48 89 F9 48 89 DA 4D 89 F0 E8 ?? ?? ?? ?? 4C 89 36 4C 89 7E 08';
         const RegisterBlockMatches3 = Memory.scanSync(__e.base, __e.size, RegisterBlockSig3);
         if (RegisterBlockMatches3.length > 1) {
             console.warn(RegisterBlockMatches3.length, 'signature matches found?');
@@ -486,17 +520,14 @@ function getDoJitAddress() {
         const RegisterBlock3 = RegisterBlockMatches3[0];
         if (RegisterBlock3) {
             console.log('MingW Clang RegisterBlock:', RegisterBlock3.address);
-            const beginSubSig1 = '41 5? 41 5? 5?';
-            const lookbackSize = 0x50;
-            const address = RegisterBlock3.address.sub(lookbackSize);
-            const subs = Memory.scanSync(address, lookbackSize, beginSubSig1);
-            if (subs.length !== 0) {
-                return subs[subs.length - 1].address;
+            const startAddress = findPrologueStart(RegisterBlock3.address, 0x50, '48 83 EC');
+            if (!startAddress.isNull()) {
+                return startAddress;
             }
         }
 
         // Windows MinGW GCC
-        const RegisterBlockSig2 = '48 89 FA 4? 89 E8 48 89 F1 E8 ?? ?? ?? ?? 4? 8B ?? 20 4? 8B ?? 28 4? 89 2B';
+        const RegisterBlockSig2 = '48 8B 4C 24 ?? 48 8D 44 24 ?? 48 39 C1 74 0E 48 8B 44 24 ?? 48 8D 50 01 E8 ?? ?? ?? ?? 4? 89 ?? 4? 89 ?? 4? 89 ?? E8';
         const RegisterBlockMatches = Memory.scanSync(__e.base, __e.size, RegisterBlockSig2);
         if (RegisterBlockMatches.length > 1) {
             console.warn(RegisterBlockMatches.length, 'signature matches found?');
@@ -504,12 +535,9 @@ function getDoJitAddress() {
         const RegisterBlock2 = RegisterBlockMatches[0];
         if (RegisterBlock2) {
             console.log('MingW RegisterBlock:', RegisterBlock2.address);
-            const beginSubSig1 = '41 5? 41 5? 41 5?';
-            const lookbackSize = 0x100;
-            const address = RegisterBlock2.address.sub(lookbackSize);
-            const subs = Memory.scanSync(address, lookbackSize, beginSubSig1);
-            if (subs.length !== 0) {
-                return subs[subs.length - 1].address;
+            const startAddress = findPrologueStart(RegisterBlock2.address, 0x80, '48 83 EC');
+            if (!startAddress.isNull()) {
+                return startAddress;
             }
         }
 
