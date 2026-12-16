@@ -13,6 +13,10 @@ console.log('[Mirror] Download: https://github.com/koukdw/emulators/releases');
 
 const arch = Process.arch;
 const isFastMem = false;
+const isX64 = arch === 'x64';
+const isVirtual = isX64 && Process.platform === 'windows';
+let idxDescriptor = isVirtual === true ? 2 : 1;
+let idxEntrypoint = idxDescriptor + 1;
 const DoJitPtr = getDoJitAddress();
 const buildRegs = createFunction_buildRegs();
 const operations = Object.create(null);
@@ -24,10 +28,6 @@ const operations = Object.create(null);
 // EmitX64::BlockDescriptor EmitX64::RegisterBlock(const IR::LocationDescriptor& descriptor, CodePtr entrypoint, CodePtr entrypoint_far, size_t size)
 // EmitX64::BlockDescriptor EmitX64::RegisterBlock(const IR::LocationDescriptor& descriptor, CodePtr entrypoint, size_t size)
 
-const isX64 = arch === 'x64';
-const isVirtual = isX64 && Process.platform === 'windows';
-const idxDescriptor = isVirtual === true ? 2 : 1;
-const idxEntrypoint = idxDescriptor + 1;
 Interceptor.attach(DoJitPtr, {
     onEnter: function (args) {
         //EmitX64_vftable = args[0]; // rcx
