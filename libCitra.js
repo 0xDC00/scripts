@@ -46,7 +46,7 @@ Interceptor.attach(DoJitPtr, {
         }
 
         const op = operations[em_address];
-        if (op !== undefined) {
+        if (op !== undefined && entrypoint.isNull() === false) {
             console.log('Attach:', ptr(em_address), entrypoint);
             Breakpoint.add(entrypoint, function () {
                 const thiz = Object.create(null);
