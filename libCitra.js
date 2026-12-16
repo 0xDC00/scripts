@@ -110,6 +110,25 @@ function getDoJitAddress() {
             }
         }
 
+        // Windows MXE / MSYS2 Clang (libc++), Azahar 2120.1+ / 2126.1+
+        const RegisterBlockSig2 =
+            "F6 44 24 ?? 01 74 ?? 48 8B 4C 24 ?? E8 ?? ?? ?? ?? 4? 89 ?? 4? 89 ?? 4? 89 ?? E8 ?? ?? ?? ?? 4? 89 ?? 4? 89 ?? 08";
+        const RegisterBlockMatches2 = Memory.scanSync(__e.base, __e.size, RegisterBlockSig2);
+        if (RegisterBlockMatches2.length > 1) {
+            console.warn(RegisterBlockMatches2.length, "MXE Clang RegisterBlock signature matches found?");
+        }
+        const RegisterBlock2 = RegisterBlockMatches2[0];
+        if (RegisterBlock2) {
+            console.log("MXE Clang RegisterBlock:", RegisterBlock2.address);
+            const beginSubSig2 = "41 5? 41 5? 5?";
+            const lookbackSize = 0x100;
+            const address = RegisterBlock2.address.sub(lookbackSize);
+            const subs = Memory.scanSync(address, lookbackSize, beginSubSig2);
+            if (subs.length !== 0) {
+                return subs[subs.length - 1].address;
+            }
+        }
+
         console.warn("Find Patch");
         // fallback to Patch when RegisterBlock not found (wrong signature or target inlined)
         const PatchSig1 =
