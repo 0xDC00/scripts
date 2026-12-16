@@ -13,6 +13,10 @@ console.log('[Mirror] Download: https://github.com/koukdw/emulators/releases');
 
 const arch = Process.arch;
 const isFastMem = false;
+const isX64 = arch === 'x64';
+const isVirtual = isX64 && Process.platform === 'windows';
+let idxDescriptor = isVirtual === true ? 2 : 1;
+let idxEntrypoint = idxDescriptor + 1;
 const DoJitPtr = getDoJitAddress();
 const buildRegs = createFunction_buildRegs();
 const operations = Object.create(null);
@@ -24,10 +28,6 @@ const operations = Object.create(null);
 // EmitX64::BlockDescriptor EmitX64::RegisterBlock(const IR::LocationDescriptor& descriptor, CodePtr entrypoint, CodePtr entrypoint_far, size_t size)
 // EmitX64::BlockDescriptor EmitX64::RegisterBlock(const IR::LocationDescriptor& descriptor, CodePtr entrypoint, size_t size)
 
-const isX64 = arch === 'x64';
-const isVirtual = isX64 && Process.platform === 'windows';
-const idxDescriptor = isVirtual === true ? 2 : 1;
-const idxEntrypoint = idxDescriptor + 1;
 Interceptor.attach(DoJitPtr, {
     onEnter: function (args) {
         //EmitX64_vftable = args[0]; // rcx
@@ -46,7 +46,7 @@ Interceptor.attach(DoJitPtr, {
         }
 
         const op = operations[em_address];
-        if (op !== undefined) {
+        if (op !== undefined && entrypoint.isNull() === false) {
             console.log('Attach:', ptr(em_address), entrypoint);
             Breakpoint.add(entrypoint, function () {
                 const thiz = Object.create(null);
@@ -107,6 +107,25 @@ function getDoJitAddress() {
             const subs = Memory.scanSync(address, lookbackSize, beginSubSig1);
             if (subs.length !== 0) {
                 return subs[subs.length - 1].address.add(1);
+            }
+        }
+
+        // Windows MXE / MSYS2 Clang (libc++), Azahar 2120.1+ / 2126.1+
+        const RegisterBlockSig2 =
+            "F6 44 24 ?? 01 74 ?? 48 8B 4C 24 ?? E8 ?? ?? ?? ?? 4? 89 ?? 4? 89 ?? 4? 89 ?? E8 ?? ?? ?? ?? 4? 89 ?? 4? 89 ?? 08";
+        const RegisterBlockMatches2 = Memory.scanSync(__e.base, __e.size, RegisterBlockSig2);
+        if (RegisterBlockMatches2.length > 1) {
+            console.warn(RegisterBlockMatches2.length, "MXE Clang RegisterBlock signature matches found?");
+        }
+        const RegisterBlock2 = RegisterBlockMatches2[0];
+        if (RegisterBlock2) {
+            console.log("MXE Clang RegisterBlock:", RegisterBlock2.address);
+            const beginSubSig2 = "41 5? 41 5? 5?";
+            const lookbackSize = 0x100;
+            const address = RegisterBlock2.address.sub(lookbackSize);
+            const subs = Memory.scanSync(address, lookbackSize, beginSubSig2);
+            if (subs.length !== 0) {
+                return subs[subs.length - 1].address;
             }
         }
 
