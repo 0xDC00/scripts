@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Hatsuyuki Sakura / はつゆきさくら
-// @version      0.1.0
+// @version      0.1.1
 // @author       Jiro3000
 // @description  NekoNyan PC release, Artemis Rev.3179 (x64)
 //
@@ -8,34 +8,25 @@
 // ==/UserScript==
 
 // Confirmed working with Agent's remote Frida connection in CrossOver.
-// Supported hatsuyuki.exe SHA-256:
+// Tested hatsuyuki.exe SHA-256:
 // 8953562b80608046662bd8c89015d04236b0ba3afee10c36469c11403de3ebaf
-// Relative addresses support ASLR; header and instruction checks reject other builds.
+// Patterns allow relocated code and changed call/RIP displacements. Other builds
+// still need the same register, stack and Artemis object layouts.
 
 // Includes text-based choices and menus. Set false for the main message windows only.
 const CAPTURE_UI = true;
-const UI_DELAY = 250;
 const sendText = trans.send(s => s);
 const states = new Map();
 let readErrorReported = false;
 
 (function () {
-    if (Process.platform !== 'windows' || Process.arch !== 'x64') {
-        throw new Error('Hatsuyuki Sakura requires the Windows x64 process.');
-    }
     const game = Process.findModuleByName('hatsuyuki.exe');
     if (game === null) throw new Error('Attach to hatsuyuki.exe.');
-    const pe = game.base.add(game.base.add(0x3c).readU32());
-    if (game.base.readU16() !== 0x5a4d || pe.readU32() !== 0x4550 ||
-        pe.add(4).readU16() !== 0x8664 || pe.add(8).readU32() !== 0x65834031 ||
-        pe.add(0x50).readU32() !== 0x518000) {
-        throw new Error('Unsupported hatsuyuki.exe build (expected Artemis Rev.3179).');
-    }
 
     const hooks = [
         // print, after CLinkableTextLayer::insert returns: RSI=input, EAX=result,
         // [RSP+0x30]=first unconsumed byte. Only capture the consumed prefix.
-        [0xcc835, '83 f8 ff 75 25 48 8b 44 24 30 48 89 44 24 20', function () {
+        ['print', 'e8 ?? ?? ?? ?? 48 8b f0 48 83 78 18 10 72 ?? 48 8b 30 48 8d 4c 24 48 e8 ?? ?? ?? ?? 45 33 ed 4c 89 6c 24 30 48 8b 4f 20 48 8b 89 a0 00 00 00 48 8b 01 4c 8d 44 24 30 48 8b d6 ff 90 90 01 00 00 83 f8 ff 75 ??', 0x40, function () {
             const c = this.context;
             if ((c.r14.toInt32() & 0xff) !== 0 || c.rdi.add(0x3520).readS32() !== 0) return;
             const result = c.rax.toInt32();
@@ -52,16 +43,16 @@ let readErrorReported = false;
         }],
         // print inside ruby: RDX is the base text, before std::string::append.
         // The annotation is supplied by the separate ruby command, so is excluded.
-        [0xcc75f, 'e8 9c f1 f3 ff 90 48 8d 4c 24 48 e8 e1 ed f3 ff', function () {
+        ['ruby print', '48 8d 4b 28 48 8d 54 24 48 e8 ?? ?? ?? ?? 48 8b d0 48 83 78 18 10 72 ?? 48 8b 10 48 8d 8f 78 37 00 00 4c 8b 40 10 e8 ?? ?? ?? ?? 90 48 8d 4c 24 48 e8 ?? ?? ?? ?? 45 84 f6', 0x26, function () {
             const c = this.context;
             if ((c.r14.toInt32() & 0xff) === 0 && c.rdi.add(0x3520).readS32() === 0) {
                 append(c.rdi, c.rdx.readUtf8String());
             }
         }],
-        [0xcccb0, '40 55 56 57 41 56 41 57 48 81 ec 80 00 00 00', function () {
+        ['rt', '40 55 56 57 41 56 41 57 48 81 ec 80 00 00 00 48 c7 44 24 28 fe ff ff ff 48 89 9c 24 c0 00 00 00 48 8b 05 ?? ?? ?? ?? 48 33 c4 48 89 44 24 70 45 0f b6 f8 48 8b f2 48 8b f9', 0, function () {
             if ((this.context.r8.toInt32() & 0xff) === 0) append(this.context.rcx, '\n');
         }],
-        [0xcce40, '40 55 56 57 41 56 41 57 48 81 ec e0 00 00 00', function () {
+        ['rp', '40 55 56 57 41 56 41 57 48 81 ec e0 00 00 00 48 c7 44 24 40 fe ff ff ff 48 89 9c 24 20 01 00 00 48 8b 05 ?? ?? ?? ?? 48 33 c4 48 89 84 24 d0 00 00 00 48 8b f2 48 8b e9 45 84 c0 0f 85 ?? ?? ?? ?? 0f b6 b9 f0 37 00 00', 0, function () {
             if ((this.context.r8.toInt32() & 0xff) !== 0) return;
             const script = this.context.rcx;
             const state = stateFor(script);
@@ -73,31 +64,32 @@ let readErrorReported = false;
             else flush(state, id);
         }],
         // @ starts a click/auto/skip wait after the whole message has been inserted.
-        [0xcbf20, '40 57 48 83 ec 60 48 c7 44 24 30 fe ff ff ff', function () {
+        ['@', '40 57 48 83 ec 60 48 c7 44 24 30 fe ff ff ff 48 89 5c 24 78 48 89 b4 24 80 00 00 00 48 8b f1 80 79 48 00 74 ?? 80 79 49 00 75 ?? 80 79 4a 00 75 ?? 83 b9 20 35 00 00 00 75 ??', 0, function () {
             flush(stateFor(this.context.rcx));
         }],
         // stop also publishes text-only choice windows without an @ command.
-        [0xc7bb0, '40 57 48 83 ec 50 48 c7 44 24 20 fe ff ff ff', function () {
+        ['stop', '40 57 48 83 ec 50 48 c7 44 24 20 fe ff ff ff 48 89 5c 24 68 48 89 74 24 70 48 8b f1 80 79 48 00 74 ?? 80 79 49 00 75 ?? 80 79 4a 00 75 ?? 83 b9 20 35 00 00 00 75 ??', 0, function () {
             flush(stateFor(this.context.rcx));
         }],
-        [0xcaad0, '40 53 48 83 ec 40 48 8b d9 48 c7 44 24 30 00 00 00 00', function () {
-            for (const state of states.values()) clearTimeout(state.timer);
+        ['reset', '40 53 48 83 ec 40 48 8b d9 48 c7 44 24 30 00 00 00 00 48 8d 4c 24 20 48 c7 44 24 38 0f 00 00 00 45 33 c0 c6 44 24 20 00 48 8d 15 ?? ?? ?? ?? e8 ?? ?? ?? ?? 48 8b 8b d0 00 00 00', 0, function () {
+            // Agent may still have a pending debounce; empty its source state.
+            for (const state of states.values()) state.layers.clear();
             states.clear();
         }],
     ];
 
-    // Validate every location before attaching anything. Never guess on a mismatch.
-    for (const [rva, signature] of hooks) {
-        const expected = signature.split(' ').map(s => parseInt(s, 16));
-        const actual = new Uint8Array(game.base.add(rva).readByteArray(expected.length));
-        if (expected.some((b, i) => actual[i] !== b)) {
-            throw new Error('Unsupported hook bytes at RVA 0x' + rva.toString(16));
+    // Resolve every signature before attaching anything; ambiguous matches are unsafe.
+    const resolved = hooks.map(([name, pattern, offset, callback]) => {
+        const matches = Memory.scanSync(game.base, game.size, pattern);
+        if (matches.length !== 1) {
+            throw new Error('Hatsuyuki Sakura: ' + name + ' pattern matched ' + matches.length + ' locations (expected 1).');
         }
-    }
+        return [matches[0].address.add(offset), callback];
+    });
     const listeners = [];
     try {
-        for (const [rva, , callback] of hooks) {
-            listeners.push(Interceptor.attach(game.base.add(rva), function () {
+        for (const [address, callback] of resolved) {
+            listeners.push(Interceptor.attach(address, function () {
                 try { callback.call(this); }
                 catch (error) {
                     if (!readErrorReported) {
@@ -125,7 +117,12 @@ function readString(address) {
 
 function stateFor(script) {
     const key = script.toString();
-    if (!states.has(key)) states.set(key, { layers: new Map(), timer: null });
+    if (!states.has(key)) {
+        const state = { layers: new Map() };
+        // Debounce UI delivery in Agent; keep layer assembly separate from timing.
+        state.sendUi = trans.send(() => takeText(state, undefined, true), 250);
+        states.set(key, state);
+    }
     return states.get(key);
 }
 
@@ -146,13 +143,17 @@ function append(script, text) {
     }
     // UI text has no consistent @ boundary. Dialogue stays buffered across timed
     // waits, font changes and ruby fragments until @, rp or stop.
-    if (!isStory(id)) {
-        clearTimeout(state.timer);
-        state.timer = setTimeout(() => flush(state, undefined, true), UI_DELAY);
-    }
+    if (!isStory(id)) state.sendUi();
 }
 
 function flush(state, selected, uiOnly = false) {
+    sendText(takeText(state, selected, uiOnly));
+}
+
+// These are semantic fragments, not timed output: ruby/style chunks concatenate
+// within a layer, and the current name survives until rp clears its own layer.
+// Agent's '200+' would instead insert newlines and deduplicate repeated chunks.
+function takeText(state, selected, uiOnly = false) {
     const output = [];
     for (const [id, layer] of state.layers) {
         if (isName(id) || (selected !== undefined && selected !== id) || (uiOnly && isStory(id))) continue;
@@ -164,5 +165,5 @@ function flush(state, selected, uiOnly = false) {
         }
         state.layers.delete(id);
     }
-    if (output.length !== 0) sendText(output.join('\n'));
+    return output.length !== 0 ? output.join('\n') : null;
 }
