@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Hatsuyuki Sakura / はつゆきさくら
-// @version      0.1.1
+// @version      0.1.2
 // @author       Jiro3000
 // @description  NekoNyan PC release, Artemis Rev.3179 (x64)
 //
@@ -26,7 +26,7 @@ let readErrorReported = false;
     const hooks = [
         // print, after CLinkableTextLayer::insert returns: RSI=input, EAX=result,
         // [RSP+0x30]=first unconsumed byte. Only capture the consumed prefix.
-        ['print', 'e8 ?? ?? ?? ?? 48 8b f0 48 83 78 18 10 72 ?? 48 8b 30 48 8d 4c 24 48 e8 ?? ?? ?? ?? 45 33 ed 4c 89 6c 24 30 48 8b 4f 20 48 8b 89 a0 00 00 00 48 8b 01 4c 8d 44 24 30 48 8b d6 ff 90 90 01 00 00 83 f8 ff 75 ??', 0x40, function () {
+        ['print', 'e8 ?? ?? ?? ?? 48 8b f0 48 83 78 18 10 72 ?? 48 8b 30 48 8d 4c 24 48 e8 ?? ?? ?? ?? 45 33 ed 4c 89 6c 24 30 48 8b 4f 20 48 8b 89 a0 00 00 00 48 8b 01 4c 8d 44 24 30 48 8b d6 ff 90 90 01 00 00 83 f8 ff 75', 0x40, function () {
             const c = this.context;
             if ((c.r14.toInt32() & 0xff) !== 0 || c.rdi.add(0x3520).readS32() !== 0) return;
             const result = c.rax.toInt32();
@@ -64,11 +64,11 @@ let readErrorReported = false;
             else flush(state, id);
         }],
         // @ starts a click/auto/skip wait after the whole message has been inserted.
-        ['@', '40 57 48 83 ec 60 48 c7 44 24 30 fe ff ff ff 48 89 5c 24 78 48 89 b4 24 80 00 00 00 48 8b f1 80 79 48 00 74 ?? 80 79 49 00 75 ?? 80 79 4a 00 75 ?? 83 b9 20 35 00 00 00 75 ??', 0, function () {
+        ['@', '40 57 48 83 ec 60 48 c7 44 24 30 fe ff ff ff 48 89 5c 24 78 48 89 b4 24 80 00 00 00 48 8b f1 80 79 48 00 74 ?? 80 79 49 00 75 ?? 80 79 4a 00 75 ?? 83 b9 20 35 00 00 00 75', 0, function () {
             flush(stateFor(this.context.rcx));
         }],
         // stop also publishes text-only choice windows without an @ command.
-        ['stop', '40 57 48 83 ec 50 48 c7 44 24 20 fe ff ff ff 48 89 5c 24 68 48 89 74 24 70 48 8b f1 80 79 48 00 74 ?? 80 79 49 00 75 ?? 80 79 4a 00 75 ?? 83 b9 20 35 00 00 00 75 ??', 0, function () {
+        ['stop', '40 57 48 83 ec 50 48 c7 44 24 20 fe ff ff ff 48 89 5c 24 68 48 89 74 24 70 48 8b f1 80 79 48 00 74 ?? 80 79 49 00 75 ?? 80 79 4a 00 75 ?? 83 b9 20 35 00 00 00 75', 0, function () {
             flush(stateFor(this.context.rcx));
         }],
         ['reset', '40 53 48 83 ec 40 48 8b d9 48 c7 44 24 30 00 00 00 00 48 8d 4c 24 20 48 c7 44 24 38 0f 00 00 00 45 33 c0 c6 44 24 20 00 48 8d 15 ?? ?? ?? ?? e8 ?? ?? ?? ?? 48 8b 8b d0 00 00 00', 0, function () {
