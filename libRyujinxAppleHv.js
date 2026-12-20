@@ -42,6 +42,8 @@ const sysIcacheInvalidatePtr = Module.findExportByName('libSystem.B.dylib', 'sys
 const sys_icache_invalidate = sysIcacheInvalidatePtr
     ? new NativeFunction(sysIcacheInvalidatePtr, 'void', ['pointer', 'size_t'])
     : null;
+const osUnfairLockPtr = Module.findExportByName('libSystem.B.dylib', 'os_unfair_lock_lock');
+const osUnfairUnlockPtr = Module.findExportByName('libSystem.B.dylib', 'os_unfair_lock_unlock');
 const machTaskSelf = new NativeFunction(
     Module.findExportByName('libSystem.B.dylib', 'mach_task_self'),
     'uint32',
@@ -314,7 +316,10 @@ function ensureTrampolineArena(mainHost, maxHookOff, neededCount) {
         return;
     }
 
-    const isFreeSlot = (addr) => addr.readU32() === 0 && addr.add(4).readU32() === 0;
+    const isSlotReserved = (addr) =>
+        trampSlots.some((s) => addr.compare(s.add(8)) < 0 && addr.add(8).compare(s) > 0);
+    const isFreeSlot = (addr) =>
+        !isSlotReserved(addr) && addr.readU32() === 0 && addr.add(4).readU32() === 0;
 
     // 1. Check MOD0 header padding in page 0 of main NSO (always R-X)
     for (let off = 0x20; off <= 0xff8; off += 4) {
@@ -484,11 +489,8 @@ function refreshIpaToHostFromRoot() {
         return false;
     }
 
-    if (!isNativeAotRyu) {
-        if (tryRefreshFromFlatMappings()) {
-            return true;
-        }
-        throw new Error('Failed to locate Ryubing HvAddressSpace flat mapping table for ' + guestMemBase);
+    if (!isNativeAotRyu && tryRefreshFromFlatMappings()) {
+        return true;
     }
 
     const ranges = Process.enumerateRanges('rw-').filter(
@@ -605,7 +607,7 @@ function refreshIpaToHostFromRoot() {
         if (l2Obj.isNull()) {
             continue;
         }
-        const l2Info = extractPtTable(l2Obj);
+        extractPtTable(l2Obj);
         const l2Children = l2Obj.add(0x08).readPointer();
         if (l2Children.isNull()) {
             continue;
@@ -615,19 +617,12 @@ function refreshIpaToHostFromRoot() {
             if (l3Obj.isNull()) {
                 continue;
             }
-            const l3Info = extractPtTable(l3Obj);
-            if (mainGuestBase === null && mainDramOffset !== null) {
-                for (let i3 = 0; i3 < 512; i3++) {
-                    const desc = l3Info.host.add(i3 * 8).readU64();
-                    if ((desc.and(3).toNumber() === 3) && desc.and(PA_MASK).equals(mainDramOffset)) {
-                        const va = uint64(i1).shl(30).or(uint64(i2).shl(21)).or(uint64(i3).shl(12));
-                        mainGuestBase = va;
-                    }
-                }
-            }
+            extractPtTable(l3Obj);
         }
     }
 
+    ttbr0Host = ipaToHost.get('0x' + ttbr0Ipa.toString(16)) ?? ttbr0Host;
+    resolveMainGuestBaseFromL1();
     return true;
 }
 
@@ -820,6 +815,76 @@ function buildGuestRegs(vcpu, guestPc, thiz) {
 }
 
 /**
+ * Relocate an ARM64 prologue instruction so it behaves identically when executed from
+ * `trampGuestVa` instead of `guestVa`, or throw before patching if it is unrelocatable.
+ * @param {number} insn
+ * @param {UInt64} guestVa
+ * @param {UInt64} trampGuestVa
+ * @returns {number}
+ */
+function relocateTrampolineInsn(insn, guestVa, trampGuestVa) {
+    const signExtend = (val, bits) => {
+        const signBit = 1 << (bits - 1);
+        return (val & signBit) ? (val - (1 << bits)) : val;
+    };
+
+    // B / BL imm26 (+/-128MB)
+    if (((insn & 0x7c000000) >>> 0) === 0x14000000) {
+        const isBl = (insn & 0x80000000) !== 0;
+        const simm26 = signExtend(insn & 0x03ffffff, 26);
+        const targetVa = int64(guestVa.toString()).add(int64(simm26).shl(2));
+        const relocatedB = encodeBranch(trampGuestVa, uint64(targetVa.toString()));
+        return (isBl ? (relocatedB | 0x80000000) : relocatedB) >>> 0;
+    }
+
+    // ADR (+/-1MB) or ADRP (+/-4GB)
+    const op24 = (insn & 0x9f000000) >>> 0;
+    if (op24 === 0x10000000 || op24 === 0x90000000) {
+        const isAdrp = op24 === 0x90000000;
+        const rd = insn & 0x1f;
+        const immlo = (insn >>> 29) & 0x3;
+        const immhi = (insn >>> 5) & 0x7ffff;
+        const simm21 = signExtend((immhi << 2) | immlo, 21);
+
+        let delta;
+        if (isAdrp) {
+            const pageMask = uint64('0xfffffffffffff000');
+            const origPage = int64(guestVa.and(pageMask).toString());
+            const targetPage = origPage.add(int64(simm21).shl(12));
+            const trampPage = int64(trampGuestVa.and(pageMask).toString());
+            delta = targetPage.sub(trampPage).shr(12).toNumber();
+        } else {
+            const targetVa = int64(guestVa.toString()).add(simm21);
+            delta = targetVa.sub(int64(trampGuestVa.toString())).toNumber();
+        }
+
+        if (delta < -0x100000 || delta >= 0x100000) {
+            throw new Error(
+                (isAdrp ? 'ADRP' : 'ADR') + ' at 0x' + guestVa.toString(16) +
+                ' out of trampoline relocation range (delta=' + delta + ')'
+            );
+        }
+        const u21 = delta & 0x1fffff;
+        return (op24 | ((u21 & 3) << 29) | (((u21 >>> 2) & 0x7ffff) << 5) | rd) >>> 0;
+    }
+
+    // Reject other PC-relative encodings before modifying guest memory
+    if (
+        ((insn & 0x3b000000) >>> 0) === 0x18000000 || // LDR / LDRSW / PRFM literal
+        ((insn & 0x7e000000) >>> 0) === 0x34000000 || // CBZ / CBNZ
+        ((insn & 0x7e000000) >>> 0) === 0x36000000 || // TBZ / TBNZ
+        ((insn & 0xff000010) >>> 0) === 0x54000000    // B.cond
+    ) {
+        throw new Error(
+            'Unsupported PC-relative prologue instruction 0x' +
+            insn.toString(16).padStart(8, '0') + ' at 0x' + guestVa.toString(16)
+        );
+    }
+
+    return insn;
+}
+
+/**
  * Patch a single guest instruction using `rel` (offset from main NSO base) and guest VA.
  */
 function installGuestHook(rel, op) {
@@ -836,29 +901,18 @@ function installGuestHook(rel, op) {
         throw new Error('Guest instruction at 0x' + guestVa.toString(16) + ' is already patched');
     }
 
-    const op24 = (origInsn & 0x9f000000) >>> 0;
-    if (
-        op24 === 0x10000000 || // ADR
-        op24 === 0x90000000 || // ADRP
-        ((origInsn & 0x7c000000) >>> 0) === 0x14000000 || // B / BL
-        ((origInsn & 0x3b000000) >>> 0) === 0x18000000 // LDR literal
-    ) {
-        console.warn(
-            'Warning: prologue instruction 0x' + origInsn.toString(16) +
-            ' at 0x' + guestVa.toString(16) + ' is PC-relative!'
-        );
-    }
-
     if (trampSlots.length === 0) {
         throw new Error('Out of trampoline space');
     }
 
-    const trampHost = trampSlots.shift();
+    const trampHost = trampSlots[0];
     const trampRel = uint64(trampHost.sub(mainDramHost).toString());
     const trampGuestVa = mainGuestBase.add(trampRel);
+    const relocatedInsn = relocateTrampolineInsn(origInsn, guestVa, trampGuestVa);
     const branchBack = encodeBranch(trampGuestVa.add(4), guestVa.add(4));
+    trampSlots.shift();
 
-    trampHost.writeU32(origInsn);
+    trampHost.writeU32(relocatedInsn);
     trampHost.add(4).writeU32(branchBack);
     flushIcache(trampHost, 8);
 
@@ -872,9 +926,8 @@ function installGuestHook(rel, op) {
         nativeHookCount.writeU32(tableIdx + 1);
     }
 
-    hostAddr.writeU32(SVC_HOOK_INSN);
-    flushIcache(hostAddr, 4);
-
+    // Publish dispatch entry BEFORE making SVC visible in guest memory so concurrent vCPUs
+    // trapping during flushIcache (which yields Frida's JS lock) never see an unmatched SVC.
     patchedHooks.set(key, {
         hostAddr,
         origInsn,
@@ -883,6 +936,9 @@ function installGuestHook(rel, op) {
         op,
         tableIdx,
     });
+
+    hostAddr.writeU32(SVC_HOOK_INSN);
+    flushIcache(hostAddr, 4);
 
     console.log(
         'AppleHv hook installed: guest=0x' + guestVa.toString(16) +
@@ -940,6 +996,8 @@ function installHvSvcHook() {
 
     const ttbr0InitFlag = Memory.alloc(4);
     ttbr0InitFlag.writeU32(0);
+    const ttbr0InitLock = Memory.alloc(8);
+    ttbr0InitLock.writeU64(0);
 
     const onTtbr0InitCb = new NativeCallback(
         (vcpuVal) => {
@@ -969,8 +1027,10 @@ function installHvSvcHook() {
         'void',
         ['uint64']
     );
+    // Pin callback, flag, and lock on globalThis so Frida's GC never collects them while svcCModule holds pointers.
     globalThis._appleHvTtbr0InitCb = onTtbr0InitCb;
     globalThis._appleHvTtbr0InitFlag = ttbr0InitFlag;
+    globalThis._appleHvTtbr0InitLock = ttbr0InitLock;
 
     svcCModule = new CModule(`
 #include <gum/guminterceptor.h>
@@ -998,6 +1058,9 @@ extern HookEntry hook_table[];
 extern volatile guint32 hook_count;
 extern void icache_invalidate(gpointer addr, gsize len);
 extern volatile guint32 ttbr0_inited;
+extern guint32 init_lock[];
+extern void unfair_lock(gpointer lock);
+extern void unfair_unlock(gpointer lock);
 
 void finalize(void) {
     guint32 n = hook_count;
@@ -1035,8 +1098,14 @@ void onEnter(GumInvocationContext * ic) {
     guint64 * val_ptr = (guint64 *)gum_invocation_context_get_nth_argument(ic, 2);
     st->vcpu = vcpu;
     if (ttbr0_inited == 0) {
-        ttbr0_inited = 1;
-        on_ttbr0_init(vcpu);
+        if (unfair_lock != NULL)
+            unfair_lock((gpointer)init_lock);
+        if (ttbr0_inited == 0) {
+            on_ttbr0_init(vcpu);
+            ttbr0_inited = 1;
+        }
+        if (unfair_unlock != NULL)
+            unfair_unlock((gpointer)init_lock);
     }
     if (sys_reg == 0xc201u) {
         st->elr_ptr = val_ptr;
@@ -1079,6 +1148,9 @@ void onLeave(GumInvocationContext * ic) {
         hook_count: nativeHookCount,
         icache_invalidate: sysIcacheInvalidatePtr ?? NULL,
         ttbr0_inited: ttbr0InitFlag,
+        init_lock: ttbr0InitLock,
+        unfair_lock: osUnfairLockPtr ?? NULL,
+        unfair_unlock: osUnfairUnlockPtr ?? NULL,
     });
 
     svcSiteListener = Interceptor.attach(hv_vcpu_get_sys_reg_ptr, {
@@ -1161,14 +1233,22 @@ function setHook(object, dfVer) {
     findGuestMemoryBlock();
     const { host } = findMainNsoDram(relativeOffsets);
     const maxOff = Math.max(...relativeOffsets);
-    ensureTrampolineArena(host, maxOff, entries.length);
 
     if (mainGuestBase !== null) {
+        const unpatchedCount = relativeOffsets.filter(
+            (rel) => !patchedHooks.has(mainGuestBase.add(rel).toString(10))
+        ).length;
+        ensureTrampolineArena(host, maxOff, unpatchedCount);
         for (const [rel, op] of entries) {
             operations[mainGuestBase.add(rel).toString(10)] = op;
             installGuestHook(rel, op);
         }
     } else {
+        const distinctRels = new Set(pendingHookEntries.map(([r]) => r));
+        for (const rel of relativeOffsets) {
+            distinctRels.add(rel);
+        }
+        ensureTrampolineArena(host, maxOff, distinctRels.size);
         pendingHookEntries.push(...entries);
         installHvSvcHook();
     }
