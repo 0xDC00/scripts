@@ -292,37 +292,62 @@ function findMainNsoDram(sampleOffsets) {
         }
     }
 
-    for (const { host, dramOff, imgSz } of nsoCandidates) {
-        const ok = matchesOffsets(host, imgSz);
-        console.log('NSO candidate: dram=0x' + dramOff.toString(16) + ' host=' + host + ' size=0x' + imgSz.toString(16) + ' match=' + ok);
-        if (ok && mainDramHost === null) {
-            mainDramHost = host;
-            mainDramOffset = dramOff;
+    const matched = [];
+    for (const cand of nsoCandidates) {
+        const ok = matchesOffsets(cand.host, cand.imgSz);
+        console.log('NSO candidate: dram=0x' + cand.dramOff.toString(16) + ' host=' + cand.host + ' size=0x' + cand.imgSz.toString(16) + ' match=' + ok);
+        if (ok) {
+            matched.push(cand);
         }
     }
 
-    if (mainDramHost === null) {
+    if (matched.length === 0) {
         throw new Error('Failed to locate main NSO in guest DRAM. Is the game booted?');
     }
+    if (matched.length > 1) {
+        throw new Error(
+            'Ambiguous main NSO candidates (' +
+            matched.map((m) => '0x' + m.dramOff.toString(16)).join(', ') +
+            ') matched hook offsets'
+        );
+    }
+
+    mainDramHost = matched[0].host;
+    mainDramOffset = matched[0].dramOff;
 
     return { host: mainDramHost, dramOffset: mainDramOffset };
 }
 
 /**
- * Find zero-padded executable slots (8 bytes each) inside main NSO `.text` for trampolines.
+ * Reserve 8-byte executable trampoline slots inside verified unused header padding
+ * between `MOD0` (`modOff + 0x1c`) and the initial `B _start` target on page 0 of `main`.
  */
 function ensureTrampolineArena(mainHost, maxHookOff, neededCount) {
     if (trampSlots.length >= neededCount) {
         return;
     }
 
+    const w0 = mainHost.readU32();
+    const modOff = mainHost.add(4).readU32();
+    const isForwardB = ((w0 & 0xfe000000) >>> 0) === 0x14000000;
+    const hasMod0 = modOff >= 8 && modOff <= 0x100 && mainHost.add(modOff).readU32() === 0x30444f4d;
+    if (!isForwardB || !hasMod0) {
+        throw new Error(
+            'Cannot verify unused NSO header padding in page 0 (w0=0x' +
+            w0.toString(16) + ', modOff=0x' + modOff.toString(16) + ')'
+        );
+    }
+
+    const bTargetOff = (w0 & 0x03ffffff) * 4;
+    const padStart = modOff + 0x1c;
+    const padEnd = Math.min(0x1000, bTargetOff);
+
     const isSlotReserved = (addr) =>
         trampSlots.some((s) => addr.compare(s.add(8)) < 0 && addr.add(8).compare(s) > 0);
     const isFreeSlot = (addr) =>
         !isSlotReserved(addr) && addr.readU32() === 0 && addr.add(4).readU32() === 0;
 
-    // 1. Check MOD0 header padding in page 0 of main NSO (always R-X)
-    for (let off = 0x20; off <= 0xff8; off += 4) {
+    for (let off = padStart; off <= padEnd - 8; off += 4) {
         const cand = mainHost.add(off);
         if (isFreeSlot(cand)) {
             trampSlots.push(cand);
@@ -333,23 +358,10 @@ function ensureTrampolineArena(mainHost, maxHookOff, neededCount) {
         }
     }
 
-    // 2. Fallback: scan backwards across 4KB page tails in main `.text`
-    for (let pageOff = (maxHookOff & ~0xfff); pageOff >= 0x1000; pageOff -= 0x1000) {
-        const pageEnd = mainHost.add(pageOff + 0x1000);
-        try {
-            for (let off = -8; off >= -0x40; off -= 8) {
-                const cand = pageEnd.add(off);
-                if (isFreeSlot(cand)) {
-                    trampSlots.push(cand);
-                    if (trampSlots.length >= neededCount) {
-                        return;
-                    }
-                }
-            }
-        } catch (_) {}
-    }
-
-    throw new Error('Failed to find ' + neededCount + ' 8-byte executable slot(s) inside main .text');
+    throw new Error(
+        'Failed to reserve ' + neededCount + ' 8-byte trampoline slot(s) in NSO page-0 padding [0x' +
+        padStart.toString(16) + ', 0x' + padEnd.toString(16) + ')'
+    );
 }
 
 /**
@@ -828,13 +840,23 @@ function relocateTrampolineInsn(insn, guestVa, trampGuestVa) {
         return (val & signBit) ? (val - (1 << bits)) : val;
     };
 
-    // B / BL imm26 (+/-128MB)
-    if (((insn & 0x7c000000) >>> 0) === 0x14000000) {
-        const isBl = (insn & 0x80000000) !== 0;
+    // Reject link branches (BL / BLR) because executing them from the trampoline
+    // would write trampGuestVa+4 into X30 instead of guestVa+4.
+    if (
+        ((insn & 0xfc000000) >>> 0) === 0x94000000 || // BL imm26
+        ((insn & 0xfffffc1f) >>> 0) === 0xd63f0000    // BLR Xn
+    ) {
+        throw new Error(
+            'Unsupported link branch instruction 0x' +
+            insn.toString(16).padStart(8, '0') + ' at 0x' + guestVa.toString(16)
+        );
+    }
+
+    // Unconditional B imm26 (+/-128MB)
+    if (((insn & 0xfc000000) >>> 0) === 0x14000000) {
         const simm26 = signExtend(insn & 0x03ffffff, 26);
         const targetVa = int64(guestVa.toString()).add(int64(simm26).shl(2));
-        const relocatedB = encodeBranch(trampGuestVa, uint64(targetVa.toString()));
-        return (isBl ? (relocatedB | 0x80000000) : relocatedB) >>> 0;
+        return encodeBranch(trampGuestVa, uint64(targetVa.toString()));
     }
 
     // ADR (+/-1MB) or ADRP (+/-4GB)
@@ -1015,16 +1037,19 @@ function installHvSvcHook() {
                     ' pages=' + ipaToHost.size +
                     ' mainGuestBase=0x' + mainGuestBase.toString(16)
                 );
-                for (const [rel, op] of pendingHookEntries) {
+                while (pendingHookEntries.length > 0) {
+                    const [rel, op] = pendingHookEntries[0];
                     operations[mainGuestBase.add(rel).toString(10)] = op;
                     installGuestHook(rel, op);
+                    pendingHookEntries.shift();
                 }
-                pendingHookEntries = [];
+                return 1;
             } catch (e) {
                 console.error('TTBR0_EL1 init error:', e);
+                return 0;
             }
         },
-        'void',
+        'int',
         ['uint64']
     );
     // Pin callback, flag, and lock on globalThis so Frida's GC never collects them while svcCModule holds pointers.
@@ -1053,7 +1078,7 @@ typedef struct {
 } HookEntry;
 
 extern guint64 on_agent_svc(guint64 vcpu, guint64 guest_pc);
-extern void on_ttbr0_init(guint64 vcpu);
+extern gint32 on_ttbr0_init(guint64 vcpu);
 extern HookEntry hook_table[];
 extern volatile guint32 hook_count;
 extern void icache_invalidate(gpointer addr, gsize len);
@@ -1101,8 +1126,8 @@ void onEnter(GumInvocationContext * ic) {
         if (unfair_lock != NULL)
             unfair_lock((gpointer)init_lock);
         if (ttbr0_inited == 0) {
-            on_ttbr0_init(vcpu);
-            ttbr0_inited = 1;
+            if (on_ttbr0_init(vcpu) != 0)
+                ttbr0_inited = 1;
         }
         if (unfair_unlock != NULL)
             unfair_unlock((gpointer)init_lock);
