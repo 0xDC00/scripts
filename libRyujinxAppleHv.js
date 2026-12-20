@@ -272,6 +272,7 @@ function findMainNsoDram(sampleOffsets) {
     };
 
     const nsoCandidates = [];
+    const seenPageBases = new Set();
     const CHUNK = 0x10000000;
     for (const r of regions) {
         for (let off = 0; off < r.size; off += CHUNK) {
@@ -280,8 +281,13 @@ function findMainNsoDram(sampleOffsets) {
                 const hits = Memory.scanSync(r.base.add(off), chunkLen, '4d 4f 44 30'); // 'MOD0'
                 for (const hit of hits) {
                     const pageBase = hit.address.and(ptr('0xfffffffffffff000'));
+                    const baseKey = pageBase.toString();
+                    if (seenPageBases.has(baseKey)) {
+                        continue;
+                    }
                     const imgSz = getNsoImageSize(pageBase);
                     if (imgSz > 0) {
+                        seenPageBases.add(baseKey);
                         const dramOff = uint64(pageBase.sub(base).toString());
                         nsoCandidates.push({ host: pageBase, dramOff, imgSz });
                     }
@@ -373,7 +379,16 @@ function resolveMainGuestBaseFromL1() {
     }
     for (let i1 = 0; i1 < 512; i1++) {
         const l1e = ttbr0Host.add(i1 * 8).readU64();
-        if (l1e.and(3).toNumber() !== 3) {
+        const l1Type = l1e.and(3).toNumber();
+        if (l1Type === 1) {
+            const blockPa = l1e.and(PA_L1_BLOCK_MASK);
+            if (mainDramOffset.compare(blockPa) >= 0 && mainDramOffset.compare(blockPa.add(0x40000000)) < 0) {
+                mainGuestBase = uint64(i1).shl(30).or(mainDramOffset.sub(blockPa));
+                return;
+            }
+            continue;
+        }
+        if (l1Type !== 3) {
             continue;
         }
         const l2Host = ipaToHost.get('0x' + l1e.and(PA_MASK).toString(16));
@@ -1099,13 +1114,8 @@ void finalize(void) {
                 if (icache_invalidate != NULL)
                     icache_invalidate((gpointer)host, 4);
             }
-            if (e->tramp_host != 0) {
-                volatile guint32 * tramp = (volatile guint32 *)(guintptr)e->tramp_host;
-                tramp[0] = 0;
-                tramp[1] = 0;
-                if (icache_invalidate != NULL)
-                    icache_invalidate((gpointer)tramp, 8);
-            }
+            /* Keep [relocatedInsn, branchBack] in tramp_host intact after restoring
+             * orig_insn so any vCPU already redirected there finishes without UDF #0. */
         }
     }
 }
@@ -1202,9 +1212,7 @@ function restoreAllHooks() {
                 entry.hostAddr.writeU32(entry.origInsn);
                 flushIcache(entry.hostAddr, 4);
             }
-            entry.trampHost.writeU32(0);
-            entry.trampHost.add(4).writeU32(0);
-            flushIcache(entry.trampHost, 8);
+            // Leave trampoline bytes intact so any in-flight vCPU finishes and branches back safely.
         } catch (_) {
             // Process may be exiting
         }
