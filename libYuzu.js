@@ -12,6 +12,24 @@ const __e =
     Process.platform === "linux" && arch === "arm64"
         ? Process.getModuleByName("libyuzu-android.so")
         : Process.mainModule ?? Process.enumerateModules()[0];
+const isAppleHvRyujinx = Process.platform === 'darwin' && arch === 'arm64' && (
+    null !== Process.findModuleByName('libryujinx.dylib') ||
+    (null !== __e.findExportByName('DotNetRuntimeInfo') && null !== Process.findModuleByName('Hypervisor'))
+);
+if (isAppleHvRyujinx) {
+    const appleHv = require('./libRyujinxAppleHv.js');
+    const appleHv_setHook = appleHv.setHook;
+    appleHv.setHook = function(object, dfVer) {
+        for (const [key, value] of Object.entries(object)) {
+            if (key.startsWith('0100')) {
+                Object.assign(object, value);
+                delete object[key];
+            }
+        }
+        return appleHv_setHook(object, dfVer);
+    };
+    return (module.exports = exports = appleHv);
+}
 if (null !== (Process.platform === 'linux' ? Module.findExportByName(null, 'DotNetRuntimeInfo') : __e.findExportByName('DotNetRuntimeInfo'))) {
     const ryujinx = require('./libRyujinx.js');
     const ryujinx_setHook = ryujinx.setHook;
