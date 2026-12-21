@@ -8,16 +8,12 @@
 
 const UE = require("./libUnrealEngine.js");
 
-// WBP_TalkWindow_C fields (FText).
 const OFFSET_BODY = 0x588;
 const OFFSET_SPEAKER = 0x658;
 
-// Collapse consecutive repeats while keeping distinct pages during fast advance.
 const sendPage = trans.send(page => page, "200+");
 let warned = false;
 
-// The initial page is populated natively before the opening animation ends.
-// Later pages go through the Reflect VM wrapper.
 const talkWindow = {
     onEnter(args) {
         this.thiz = args[0];
@@ -38,5 +34,6 @@ const talkWindow = {
     }
 };
 
+// Reflect skips the first page.
 UE.setHook("/Script/mucha.CPP_WBP_TalkWindow:HandleOpenAnimationFinished", talkWindow);
 UE.setHook("/Script/mucha.CPP_WBP_TalkWindow:Reflect", talkWindow);
