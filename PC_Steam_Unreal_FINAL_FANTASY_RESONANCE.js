@@ -15,7 +15,7 @@ trans.replace(text => text
     .replace(/\r\n?/g, "\n").trim() || null);
 
 const genericHandler = trans.send(text => text, "200+");
-const chapterHandler = trans.send(text => text + " ", "200++");
+const chapterHandler = trans.send(text => text, "200+ +");
 const scrollHandler = trans.send(text => text, 200);
 
 const talkWindow = source => ({
