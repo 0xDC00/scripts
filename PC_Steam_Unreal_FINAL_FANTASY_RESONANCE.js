@@ -51,9 +51,7 @@ const setters = new Set();
 UE.setHook("/Script/UMG.TextBlock:SetText", {
     onEnter(args) {
         this.thiz = args[0];
-        if (LOG_UI) {
-            hookNativeLogger(this.thiz);
-        }
+        hookNativeTextBlock(this.thiz);
     },
     onLeave() {
         const ctx = UE.getObjectFullName(this.thiz);
@@ -86,7 +84,7 @@ UE.setHook("/Script/UMG.RichTextBlock:SetText", {
     }
 });
 
-function hookNativeLogger(thiz) {
+function hookNativeTextBlock(thiz) {
     const setter = thiz.readPointer().add(0x358).readPointer();
     if (setters.has(setter.toString())) {
         return;
@@ -95,7 +93,11 @@ function hookNativeLogger(thiz) {
     Interceptor.attach(setter, {
         onEnter(args) {
             const ctx = UE.getObjectFullName(args[0]);
-            if (!ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Text_Title") &&
+            if (ctx.endsWith(".WBP_ChapterBegin_C.WidgetTree.WBP_ChapterTitle.WidgetTree.Text_ChapterNo") ||
+                ctx.endsWith(".WBP_ChapterBegin_C.WidgetTree.WBP_ChapterTitle.WidgetTree.Text_ChapterName")) {
+                genericHandler(args[1].readFTextStringUE5());
+            } else if (LOG_UI &&
+                !ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Text_Title") &&
                 !ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Text_Description") &&
                 !ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Page")) {
                 logUI("TextBlock:SetText native", ctx, args[1]);
