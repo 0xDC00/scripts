@@ -4,6 +4,7 @@
 // @author       [DC]
 // @description  WIP
 NativePointer.prototype.readFTextString = function () { return readFTextString(this) };
+NativePointer.prototype.readFTextStringUE5 = function () { return readFTextStringUE5(this) };
 const POINTER_SIZE = Process.pointerSize;
 const [OFFSET_ID, OFFSET_CLASS, OFFSET_NAME, OFFSET_OUTER] = [0xC, 0x10, 0x18, 0x20];
 const __e = Process.enumerateModules()[0];
@@ -313,38 +314,56 @@ function setHook(fullName, callbackOrProbe) {
 
 function readFTextString(address) {
     const data = address.readPointer();
-    if (data.isNull()) return '';
+    //console.log(hexdump(data));
 
-    let str;
-    if (POINTER_SIZE === 8) {
-        // UE5 indirect text repeats the history and owner pointers.
-        const history = data.add(0x18).readPointer();
-        const owner = data.add(0x20).readPointer();
-        if (!history.isNull() && !owner.isNull() &&
-            history.readPointer().equals(history) &&
-            history.add(POINTER_SIZE).readPointer().equals(owner)) {
-            const display = history.add(0x20).readPointer();
-            if (display.isNull()) return '';
-            str = display.add(0x10);
-        } else {
-            // UE5 inline length and capacity overlap a UE4 pointer.
-            const num = data.add(0x28).readS32();
-            if (num > 0 && num <= data.add(0x2c).readS32()) str = data.add(0x20);
+    let length;
+    let value;
+    const ptr1 = data.add(POINTER_SIZE).readPointer();
+    if (ptr1.isNull() !== true) {
+        try {
+            if (data.add(0x30).readPointer().isNull() === true)
+                return ''; // force empty
+
+            const data2 = data.add(0x18).readPointer().add(0x38).readPointer().add(0x20).readPointer();
+            value = data2.readPointer();
+            length = data2.add(POINTER_SIZE).readU32();
+        }
+        catch {
+            value = data.add(0x28).readPointer();
+            length = data.add(0x30).readU32();
         }
     }
-
-    if (str === undefined) {
-        if (!data.add(POINTER_SIZE).readPointer().isNull()) {
-            if (data.add(0x30).readPointer().isNull()) return '';
-            try {
-                str = data.add(0x18).readPointer().add(0x38).readPointer().add(0x20).readPointer();
-            } catch {
-                str = data.add(0x28);
-            }
-        } else {
-            const length = data.add(0x30).readU32();
-            str = data.add(length === data.add(0x40).readU32() ? 0x28 : 0x48);
+    else {
+        length = data.add(0x30).readU32();
+        const len = data.add(0x40).readU32();
+        if (length === len) {
+            value = data.add(0x28).readPointer();
         }
+        else {
+            value = data.add(0x48).readPointer();
+            length = data.add(0x50).readU32();
+        }
+
+    }
+
+    if (length === 0) return '';
+    return value.readUtf16String(length - 1);
+}
+
+function readFTextStringUE5(address) {
+    const data = address.readPointer();
+    if (data.isNull()) return '';
+
+    const history = data.add(0x18).readPointer();
+    const owner = data.add(0x20).readPointer();
+    let str = data.add(0x20);
+    // Indirect text repeats the history and owner pointers.
+    if (!history.isNull() && !owner.isNull() &&
+        history.readPointer().equals(history) &&
+        history.add(POINTER_SIZE).readPointer().equals(owner)) {
+        const display = history.add(0x20).readPointer();
+        if (display.isNull()) return '';
+        str = display.add(0x10);
     }
 
     const length = str.add(POINTER_SIZE).readU32();
