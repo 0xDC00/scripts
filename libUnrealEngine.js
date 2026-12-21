@@ -347,8 +347,9 @@ function readFTextString(address) {
         }
     }
 
-    const buffer = str.readPointer();
-    return buffer.isNull() ? '' : buffer.readUtf16String();
+    const length = str.add(POINTER_SIZE).readU32();
+    if (length === 0) return '';
+    return str.readPointer().readUtf16String(length - 1);
 }
 
 /**
