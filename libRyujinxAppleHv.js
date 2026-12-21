@@ -10,6 +10,10 @@ if (Process.platform !== 'darwin' || Process.arch !== 'arm64') {
     throw new Error('libRyujinxAppleHv.js only supports macOS arm64');
 }
 
+if (globalThis.ARM === true) {
+    throw new Error('libRyujinxAppleHv.js does not support 32-bit ARM Switch titles (globalThis.ARM = true)');
+}
+
 const isNativeAotRyu = Process.findModuleByName('libryujinx.dylib') !== null;
 
 const hvMod = Process.findModuleByName('Hypervisor')
@@ -59,6 +63,15 @@ const machVmRegion = new NativeFunction(
 const HV_SYS_REG_TTBR0_EL1 = 0xc100;
 const HV_SYS_REG_ELR_EL1 = 0xc201;
 const HV_SYS_REG_SP_EL0 = 0xc208;
+const HV_SYS_REG_ESR_EL1 = 0xc290;
+const ESR_EC_SVC64 = 0x15;
+// ESR_EL1 for trapped MRS XZR, TPIDRRO_EL0:
+// EC=0x18, IL=1, Op0=3, Op1=3, CRn=13, CRm=0, Op2=3, Rt=31 (XZR), Direction=1 (MRS)
+const ESR_MRS_XZR_TPIDRRO_EL0 = 0x6030fbe1;
+const INSN_NOP = 0xd503201f;
+const MOD0_MAGIC = 0x30444f4d; // 'MOD0' LE
+const LNY0_MAGIC = 0x30594e4c; // 'LNY0' LE
+const LNY1_MAGIC = 0x31594e4c; // 'LNY1' LE
 const SVC_HOOK_ID = 0x4147;
 const SVC_HOOK_INSN = (0xd4000001 | (SVC_HOOK_ID << 5)) >>> 0;
 const PA_MASK = uint64('0x0000fffffffff000');
@@ -66,17 +79,21 @@ const PA_L1_BLOCK_MASK = uint64('0x0000ffffc0000000');
 const PA_L2_BLOCK_MASK = uint64('0x0000ffffffe00000');
 
 const MAX_HOOKS = 64;
-// Native HookEntry struct layout (24 bytes):
+// Native HookEntry struct layout (16 bytes):
 //   +0x00: uint64 host_addr
-//   +0x08: uint64 tramp_host
-//   +0x10: uint32 orig_insn
-//   +0x14: uint32 restored (0 = active, 1 = restored)
-const HOOK_ENTRY_SIZE = 24;
+//   +0x08: uint32 orig_insn
+//   +0x0c: uint32 restored (0 = active, 1 = restored)
+// Note: Mutable state accessed by svcCModule MUST live in rw- Memory.alloc() buffers
+// rather than CModule globals, because Frida maps CModule sections r-x on macOS arm64 (W^X).
+const HOOK_ENTRY_SIZE = 16;
 const nativeHookTable = Memory.alloc(MAX_HOOKS * HOOK_ENTRY_SIZE);
 const nativeHookCount = Memory.alloc(4);
 nativeHookCount.writeU32(0);
+const ttbr0InitFlag = Memory.alloc(4);
+ttbr0InitFlag.writeU32(0);
+const ttbr0InitLock = Memory.alloc(8);
+ttbr0InitLock.writeU64(0);
 
-const operations = Object.create(null); // guestVaStr -> callback
 const patchedHooks = new Map(); // guestVaStr -> { hostAddr, origInsn, trampHost, trampGuestVa, op, tableIdx }
 const ipaToHost = new Map(); // 4KB-aligned IPA hex string -> pinned NativePointer
 const regBuf = Memory.alloc(8);
@@ -91,6 +108,7 @@ let flatMappingBase = null;
 let ttbr0Ipa = null;
 let ttbr0Host = null;
 let ttbr0RangeSize = 0;
+let cachedRootPt = null;
 let pendingHookEntries = [];
 let trampSlots = [];
 let cachedPadBounds = null;
@@ -99,18 +117,18 @@ const MAX_TTBR0_DISCOVERY_ATTEMPTS = 8;
 const reusedTramps = new Map(); // rel -> trampHost already populated with exact [relocInsn, branchBack]
 let svcCModule = null;
 let jsAgentCallback = null;
+let ttbr0InitCallback = null;
 let svcSiteListener = null;
 
 console.warn('[Compatibility]');
 console.warn('Ryujinx AppleHv (macOS Hypervisor.framework)');
 
 /**
- * Emit verbose internal diagnostics only when `globalThis.APPLEHV_DEBUG === true`.
+ * Return true when verbose AppleHv internal diagnostics are enabled via `globalThis.APPLEHV_DEBUG`.
+ * @returns {boolean}
  */
-function debugLog(...args) {
-    if (globalThis.APPLEHV_DEBUG === true) {
-        console.log(...args);
-    }
+function isDebug() {
+    return globalThis.APPLEHV_DEBUG === true;
 }
 
 /**
@@ -142,7 +160,7 @@ function enumerateRwMachRegions() {
     const task = machTaskSelf();
     const out = [];
 
-    for (let i = 0; i < 8192; i++) {
+    for (let i = 0; i < 65536; i++) {
         countPtr.writeU32(VM_REGION_BASIC_INFO_COUNT_64);
         const kr = machVmRegion(task, addrPtr, sizePtr, VM_REGION_BASIC_INFO_64, infoPtr, countPtr, objPtr);
         if (kr !== 0) {
@@ -169,6 +187,7 @@ function enumerateRwMachRegions() {
 
 /**
  * Locate the contiguous ~4GB Switch physical DRAM block (`0x7000000000..` / `0x7020000000..`).
+ * @returns {{ base: NativePointer, size: number, regions: Array<{base: NativePointer, size: number, sizeU64: UInt64}> }}
  */
 function findGuestMemoryBlock() {
     if (guestMemBase !== null) {
@@ -225,7 +244,9 @@ function findGuestMemoryBlock() {
     guestMemBase = bestStart;
     guestMemSize = bestSize;
     guestDramRegions = bestRegions;
-    debugLog('AppleHv guest DRAM block:', guestMemBase, 'size=0x' + guestMemSize.toString(16));
+    if (isDebug()) {
+        console.log('AppleHv guest DRAM block:', guestMemBase, 'size=0x' + guestMemSize.toString(16));
+    }
     return { base: guestMemBase, size: guestMemSize, regions: guestDramRegions };
 }
 
@@ -238,19 +259,23 @@ function findGuestMemoryBlock() {
 function getNsoImageSize(addr) {
     try {
         const w0 = addr.readU32();
-        const isValidW0 = w0 === 0 || w0 === 0xd503201f || ((w0 & 0xfc000000) >>> 0) === 0x14000000;
+        const isValidW0 = w0 === 0 || w0 === INSN_NOP || ((w0 & 0xfe000000) >>> 0) === 0x14000000;
         if (!isValidW0) {
             return 0;
         }
         const modOff = addr.add(4).readU32();
-        if (modOff < 8 || modOff > 0x100) {
+        if (modOff < 8 || modOff > 0x100 || (modOff & 3) !== 0) {
             return 0;
         }
         const modAddr = addr.add(modOff);
-        if (modAddr.readU32() !== 0x30444f4d) { // 'MOD0' LE
+        if (modAddr.readU32() !== MOD0_MAGIC) {
             return 0;
         }
-        const bssStartOff = modAddr.add(8).readU32();
+        const bssStartOff = modAddr.add(8).readS32();
+        const bssEndOff = modAddr.add(12).readS32();
+        if (bssStartOff <= 0 || bssEndOff < bssStartOff || bssStartOff >= 0x40000000) {
+            return 0;
+        }
         return modOff + bssStartOff;
     } catch (_) {
         return 0;
@@ -260,6 +285,7 @@ function getNsoImageSize(addr) {
 /**
  * Locate the `main` NSO inside the 4GB guest DRAM block (`0x7000000000..0x7100000000`).
  * @param {number[]} sampleOffsets Relative offsets from main NSO base to validate
+ * @returns {{ host: NativePointer, dramOffset: UInt64 }}
  */
 function findMainNsoDram(sampleOffsets) {
     if (mainDramHost !== null) {
@@ -315,7 +341,9 @@ function findMainNsoDram(sampleOffsets) {
     const matched = [];
     for (const cand of nsoCandidates) {
         const ok = matchesOffsets(cand.host, cand.imgSz);
-        debugLog('NSO candidate: dram=0x' + cand.dramOff.toString(16) + ' host=' + cand.host + ' size=0x' + cand.imgSz.toString(16) + ' match=' + ok);
+        if (isDebug()) {
+            console.log('NSO candidate: dram=0x' + cand.dramOff.toString(16) + ' host=' + cand.host + ' size=0x' + cand.imgSz.toString(16) + ' match=' + ok);
+        }
         if (ok) {
             matched.push(cand);
         }
@@ -340,43 +368,58 @@ function findMainNsoDram(sampleOffsets) {
 
 /**
  * Reserve or reuse 8-byte executable trampoline slots inside verified unused header/alignment
- * padding immediately following `MOD0` (`modOff + 0x1c`) before the first `.text` instruction.
- * Reusing an existing matching trampoline lets detach + re-attach work in the same session
- * without clearing active trampolines or touching literal pools.
- * @param {NativePointer} mainHost
- * @param {number[]} targetRels
+ * padding immediately following `MOD0` (`modOff + 0x1c`, skipping an optional `LNY0`/`LNY1` record)
+ * before the first `.text` instruction. Reusing an existing matching trampoline lets detach +
+ * re-attach work in the same session without clearing active trampolines or touching literal pools.
+ * @param {NativePointer} mainHost Host pointer to the start of the `main` NSO in guest DRAM
+ * @param {number[]} targetRels Relative offsets from the `main` NSO base that need trampoline slots
  */
 function ensureTrampolineArena(mainHost, targetRels) {
     if (cachedPadBounds === null || !cachedPadBounds.host.equals(mainHost)) {
         const w0 = mainHost.readU32();
         const modOff = mainHost.add(4).readU32();
         const isForwardB = ((w0 & 0xfe000000) >>> 0) === 0x14000000;
-        const isEmptyOrNopW0 = w0 === 0 || w0 === 0xd503201f;
-        const hasMod0 = modOff >= 8 && modOff <= 0x100 && mainHost.add(modOff).readU32() === 0x30444f4d;
+        const isEmptyOrNopW0 = w0 === 0 || w0 === INSN_NOP;
+        const hasMod0 =
+            modOff >= 8 &&
+            modOff <= 0x100 &&
+            (modOff & 3) === 0 &&
+            mainHost.add(modOff).readU32() === MOD0_MAGIC;
         if ((!isForwardB && !isEmptyOrNopW0) || !hasMod0) {
             throw new Error(
                 'Cannot verify unused NSO header padding in page 0 (w0=0x' +
                 w0.toString(16) + ', modOff=0x' + modOff.toString(16) + ')'
             );
         }
+        let padStart = modOff + 0x1c;
+        const padLimit = isForwardB ? Math.min(0x1000, (w0 & 0x03ffffff) * 4) : 0x1000;
+        if (padStart + 8 <= padLimit) {
+            const extMagic = mainHost.add(padStart).readU32();
+            if (extMagic === LNY0_MAGIC || extMagic === LNY1_MAGIC) {
+                padStart += 8;
+            }
+        }
         cachedPadBounds = {
             host: mainHost,
-            padStart: modOff + 0x1c,
-            padLimit: isForwardB ? Math.min(0x1000, (w0 & 0x03ffffff) * 4) : 0x1000,
+            padStart,
+            padLimit,
         };
     }
 
     const { padStart, padLimit } = cachedPadBounds;
     const dummyBase = uint64('0x100000000');
 
-    // Precompute expected [relocInsn, branchBack] pairs for each target offset (ASLR-independent).
+    // Pre-read original instruction per target offset so matchAt avoids repeated memory reads.
     const remainingRels = new Set();
-    const expectedByRel = new Map();
+    const origInsnByRel = new Map();
     for (const rel of targetRels) {
         if (reusedTramps.has(rel)) {
             continue;
         }
         remainingRels.add(rel);
+        if (!origInsnByRel.has(rel)) {
+            origInsnByRel.set(rel, mainHost.add(rel).readU32());
+        }
     }
 
     const occupiedTramps = new Set();
@@ -409,26 +452,19 @@ function ensureTrampolineArena(mainHost, targetRels) {
     const matchAt = (off, cand) => {
         const wA = cand.readU32();
         const wB = cand.add(4).readU32();
+        const fakeTrampVa = dummyBase.add(off);
         for (const rel of remainingRels) {
-            let exp = expectedByRel.get(rel);
-            if (exp === undefined) {
-                const origInsn = mainHost.add(rel).readU32();
-                const fakeGuestVa = dummyBase.add(rel);
-                const fakeTrampVa = dummyBase.add(off);
-                try {
-                    const rInsn = relocateTrampolineInsn(origInsn, fakeGuestVa, fakeTrampVa);
-                    const bBack = encodeBranch(fakeTrampVa.add(4), fakeGuestVa.add(4));
-                    exp = [rInsn, bBack];
-                } catch (_) {
-                    exp = null;
+            const origInsn = origInsnByRel.get(rel);
+            const fakeGuestVa = dummyBase.add(rel);
+            try {
+                const rInsn = relocateTrampolineInsn(origInsn, fakeGuestVa, fakeTrampVa);
+                const bBack = encodeBranch(fakeTrampVa.add(4), fakeGuestVa.add(4));
+                if (wA === rInsn && wB === bBack) {
+                    return rel;
                 }
-                expectedByRel.set(rel, exp);
+            } catch (_) {
+                // Unrelocatable instruction cannot match a trampoline
             }
-            if (exp !== null && wA === exp[0] && wB === exp[1]) {
-                return rel;
-            }
-            // Note: expected depends on tramp off for PC-rel, so recompute if another offset needed
-            expectedByRel.delete(rel);
         }
         return null;
     };
@@ -527,6 +563,7 @@ function resolveMainGuestBaseFromL1() {
 /**
  * Ryubing/CoreCLR path: locate the contiguous 32-byte `HvAddressSpace` mapping table
  * whose entry 0 is `(host=guestMemBase, ipa=0, size=guestMemSize)`, then populate `ipaToHost`.
+ * @returns {boolean} True if the flat mapping table was located and `ipaToHost` was refreshed
  */
 function tryRefreshFromFlatMappings() {
     // 1. Check flat 32-byte HvAddressSpace table (host, ipa, size, perms):
@@ -546,25 +583,28 @@ function tryRefreshFromFlatMappings() {
 
     if (!isFlatEntry0(flatMappingBase)) {
         flatMappingBase = null;
-        const patBuf = Memory.alloc(16);
-        patBuf.writePointer(guestMemBase);
-        patBuf.add(8).writeU64(0);
-        const bytes = new Uint8Array(ArrayBuffer.wrap(patBuf, 16));
-        const pat = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join(' ');
+        const pat = guestMemBase.toMatchPattern() + ' 00 00 00 00 00 00 00 00';
+        const anonRanges = Process.enumerateRanges('rw-').filter((r) => !r.file && r.size < 0x40000000);
+        const fastRanges = anonRanges.filter((r) => r.size === 0x400000);
+        const fallbackRanges = anonRanges.filter((r) => r.size !== 0x400000);
 
-        const gcRanges = Process.enumerateRanges('rw-').filter((r) => !r.file && r.size === 0x400000);
-        for (const r of gcRanges) {
-            try {
-                for (const h of Memory.scanSync(r.base, r.size, pat)) {
-                    if (isFlatEntry0(h.address)) {
-                        flatMappingBase = h.address;
+        for (const rangeList of [fastRanges, fallbackRanges]) {
+            for (const r of rangeList) {
+                try {
+                    for (const h of Memory.scanSync(r.base, r.size, pat)) {
+                        if (isFlatEntry0(h.address)) {
+                            flatMappingBase = h.address;
+                            break;
+                        }
+                    }
+                    if (flatMappingBase !== null) {
                         break;
                     }
-                }
-                if (flatMappingBase !== null) {
-                    break;
-                }
-            } catch (_) {}
+                } catch (_) {}
+            }
+            if (flatMappingBase !== null) {
+                break;
+            }
         }
     }
 
@@ -610,6 +650,7 @@ function tryRefreshFromFlatMappings() {
 /**
  * Find the pinned host page for `TTBR0_EL1` and locate the managed `HvPageTable` root
  * (or Ryubing flat `HvAddressSpace` table) to cache `(ipa -> hostPtr)` translations.
+ * @returns {boolean} True if `ipaToHost` was refreshed from the active guest page tables
  */
 function refreshIpaToHostFromRoot() {
     if (ttbr0Ipa === null) {
@@ -620,12 +661,44 @@ function refreshIpaToHostFromRoot() {
         return true;
     }
 
-    const ranges = Process.enumerateRanges('rw-').filter(
-        (r) => r.base.compare(guestMemBase) < 0 || r.base.compare(guestMemBase.add(guestMemSize)) >= 0
-    );
+    const isValidRootPt = (pt) => {
+        if (pt === null) {
+            return false;
+        }
+        try {
+            if (!pt.add(0x28).readU64().equals(0) || pt.add(0x30).readU32() !== 0x1000) {
+                return false;
+            }
+            const ch = pt.add(0x08).readPointer();
+            if (ch.isNull() || ch.add(8).readU32() !== 512) {
+                return false;
+            }
+            const ab = pt.add(0x20).readPointer();
+            if (ab.isNull() || !ab.add(0x28).readU64().equals(ttbr0Ipa)) {
+                return false;
+            }
+            const mb = ab.add(0x08).readPointer();
+            return !mb.isNull() && !mb.add(0x10).readPointer().isNull();
+        } catch (_) {
+            return false;
+        }
+    };
 
-    // 1. Find the pinned 16KB..1MB host block containing the L1 table (if not cached yet)
-    if (ttbr0Host === null) {
+    let rootPt = isValidRootPt(cachedRootPt) ? cachedRootPt : null;
+    if (rootPt === null) {
+        cachedRootPt = null;
+        const ranges = Process.enumerateRanges('rw-').filter(
+            (r) => r.base.compare(guestMemBase) < 0 || r.base.compare(guestMemBase.add(guestMemSize)) >= 0
+        );
+        const heapRanges = ranges.filter((r) => r.size < 0x40000000);
+
+        // 1. Collect candidate pinned 16KB..1MB host blocks containing the L1 table.
+        //    Try cached ttbr0Host first, then scan remaining candidates so a false positive
+        //    never permanently blocks discovery.
+        const candidates = [];
+        if (ttbr0Host !== null && ttbr0RangeSize > 0) {
+            candidates.push({ host: ttbr0Host, rangeSize: ttbr0RangeSize });
+        }
         const nextIpa = ttbr0Ipa.add(0x1000).or(3);
         const maxIpa = ttbr0Ipa.add(0x40000);
         for (const r of ranges) {
@@ -634,84 +707,93 @@ function refreshIpaToHostFromRoot() {
             }
             for (let off = 0; off < r.size; off += 0x1000) {
                 const p = r.base.add(off);
-                const e0 = p.readU64();
-                if (e0.equals(nextIpa) || (e0.and(0xfff).toNumber() === 3 && e0.compare(ttbr0Ipa) >= 0 && e0.compare(maxIpa) < 0 && p.add(8).readU64().equals(0))) {
-                    ttbr0Host = p;
-                    ttbr0RangeSize = r.size;
-                    break;
+                if (ttbr0Host !== null && p.equals(ttbr0Host)) {
+                    continue;
                 }
-            }
-            if (ttbr0Host !== null) {
-                break;
-            }
-        }
-        if (ttbr0Host === null) {
-            throw new Error('Failed to locate TTBR0_EL1 L1 host block for IPA 0x' + ttbr0Ipa.toString(16));
-        }
-    }
-
-    // 2. Locate the managed HvPageTable root object referencing `ttbr0Host`
-    // MemoryBlock: +0x10 = Pointer, +0x18 = Size
-    // AllocatorBlock: +0x08 = MemoryBlock, +0x28 = IpaBase
-    // HvPageTable: +0x08 = children[], +0x20 = AllocatorBlock, +0x28 = Offset, +0x30 = Size (0x1000)
-    const targetPattern = ttbr0Host.toMatchPattern();
-    let rootPt = null;
-    const heapRanges = ranges.filter((r) => r.size < 0x40000000);
-
-    outer:
-    for (const r of heapRanges) {
-        try {
-            for (const h of Memory.scanSync(r.base, r.size, targetPattern)) {
-                const mb = h.address.sub(0x10);
-                let sz;
+                let e0, e1;
                 try {
-                    sz = mb.add(0x18).readU64();
+                    e0 = p.readU64();
+                    e1 = p.add(8).readU64();
                 } catch (_) {
                     continue;
                 }
-                if (!sz.equals(ttbr0RangeSize)) {
-                    continue;
+                if (
+                    e0.equals(nextIpa) ||
+                    (e0.and(0xfff).toNumber() === 3 && e0.compare(ttbr0Ipa) >= 0 && e0.compare(maxIpa) < 0 && e1.equals(0))
+                ) {
+                    candidates.push({ host: p, rangeSize: r.size });
                 }
-                const mbPat = mb.toMatchPattern();
-                for (const r2 of heapRanges) {
-                    try {
-                        for (const h2 of Memory.scanSync(r2.base, r2.size, mbPat)) {
-                            const ab = h2.address.sub(0x08);
-                            let abIpa;
+            }
+        }
+
+        if (candidates.length === 0) {
+            ttbr0Host = null;
+            ttbr0RangeSize = 0;
+            throw new Error('Failed to locate TTBR0_EL1 L1 host block for IPA 0x' + ttbr0Ipa.toString(16));
+        }
+
+        // 2. Locate the managed HvPageTable root object referencing a candidate host page
+        // MemoryBlock: +0x10 = Pointer, +0x18 = Size
+        // AllocatorBlock: +0x08 = MemoryBlock, +0x28 = IpaBase
+        // HvPageTable: +0x08 = children[], +0x20 = AllocatorBlock, +0x28 = Offset, +0x30 = Size (0x1000)
+        outer:
+        for (const cand of candidates) {
+            const targetPattern = cand.host.toMatchPattern();
+            for (const r of heapRanges) {
+                try {
+                    for (const h of Memory.scanSync(r.base, r.size, targetPattern)) {
+                        const mb = h.address.sub(0x10);
+                        let sz;
+                        try {
+                            sz = mb.add(0x18).readU64();
+                        } catch (_) {
+                            continue;
+                        }
+                        if (!sz.equals(cand.rangeSize)) {
+                            continue;
+                        }
+                        const mbPat = mb.toMatchPattern();
+                        for (const r2 of heapRanges) {
                             try {
-                                abIpa = ab.add(0x28).readU64();
-                            } catch (_) {
-                                continue;
-                            }
-                            if (!abIpa.equals(ttbr0Ipa)) {
-                                continue;
-                            }
-                            const abPat = ab.toMatchPattern();
-                            for (const r3 of heapRanges) {
-                                try {
-                                    for (const h3 of Memory.scanSync(r3.base, r3.size, abPat)) {
-                                        const pt = h3.address.sub(0x20);
+                                for (const h2 of Memory.scanSync(r2.base, r2.size, mbPat)) {
+                                    const ab = h2.address.sub(0x08);
+                                    let abIpa;
+                                    try {
+                                        abIpa = ab.add(0x28).readU64();
+                                    } catch (_) {
+                                        continue;
+                                    }
+                                    if (!abIpa.equals(ttbr0Ipa)) {
+                                        continue;
+                                    }
+                                    const abPat = ab.toMatchPattern();
+                                    for (const r3 of heapRanges) {
                                         try {
-                                            if (pt.add(0x28).readU64().equals(0) && pt.add(0x30).readU32() === 0x1000) {
-                                                const ch = pt.add(0x08).readPointer();
-                                                if (!ch.isNull() && ch.add(8).readU32() === 512) {
+                                            for (const h3 of Memory.scanSync(r3.base, r3.size, abPat)) {
+                                                const pt = h3.address.sub(0x20);
+                                                if (isValidRootPt(pt)) {
                                                     rootPt = pt;
+                                                    ttbr0Host = cand.host;
+                                                    ttbr0RangeSize = cand.rangeSize;
+                                                    cachedRootPt = pt;
                                                     break outer;
                                                 }
                                             }
                                         } catch (_) {}
                                     }
-                                } catch (_) {}
-                            }
+                                }
+                            } catch (_) {}
                         }
-                    } catch (_) {}
-                }
+                    }
+                } catch (_) {}
             }
-        } catch (_) {}
-    }
+        }
 
-    if (rootPt === null) {
-        throw new Error('Failed to locate HvPageTable root object for TTBR0_EL1');
+        if (rootPt === null) {
+            ttbr0Host = null;
+            ttbr0RangeSize = 0;
+            throw new Error('Failed to locate HvPageTable root object for TTBR0_EL1');
+        }
     }
 
     const extractPtTable = (ptObj) => {
@@ -766,16 +848,23 @@ function guestPaToHost(pa) {
 }
 
 /**
- * Look up a page table's host pointer by IPA, refreshing the HvPageTable map once on miss.
+ * Look up a page table's host pointer by IPA, optionally refreshing the HvPageTable map once on miss.
  * @param {UInt64} tableIpa
- * @param {boolean} allowRefresh
+ * @param {{ refreshed: boolean }|null} refreshState
  * @returns {NativePointer|undefined}
  */
-function getPtHost(tableIpa, allowRefresh) {
+function getPtHost(tableIpa, refreshState) {
     const key = '0x' + tableIpa.toString(16);
     let host = ipaToHost.get(key);
-    if (host === undefined && allowRefresh) {
-        refreshIpaToHostFromRoot();
+    if (host === undefined && refreshState !== null && !refreshState.refreshed) {
+        refreshState.refreshed = true;
+        try {
+            refreshIpaToHostFromRoot();
+        } catch (e) {
+            if (isDebug()) {
+                console.log('Page table refresh failed for IPA ' + key + ':', e);
+            }
+        }
         host = ipaToHost.get(key);
     }
     return host;
@@ -796,6 +885,7 @@ function guestVaToHost(guestAddr) {
         return NULL;
     }
 
+    const refreshState = { refreshed: false };
     const i1 = va.shr(30).and(0x1ff).toNumber();
     const l1e = ttbr0Host.add(i1 * 8).readU64();
     const l1Type = l1e.and(3).toNumber();
@@ -805,7 +895,7 @@ function guestVaToHost(guestAddr) {
     if (l1Type !== 3) {
         return NULL;
     }
-    const l2Host = getPtHost(l1e.and(PA_MASK), true);
+    const l2Host = getPtHost(l1e.and(PA_MASK), refreshState);
     if (l2Host === undefined) {
         return NULL;
     }
@@ -819,7 +909,7 @@ function guestVaToHost(guestAddr) {
     if (l2Type !== 3) {
         return NULL;
     }
-    const l3Host = getPtHost(l2e.and(PA_MASK), true);
+    const l3Host = getPtHost(l2e.and(PA_MASK), refreshState);
     if (l3Host === undefined) {
         return NULL;
     }
@@ -870,7 +960,7 @@ function explainGuestVa(va) {
     if (l1Type !== 3) {
         return `l1[${i1}]=0x${l1e.toString(16)}`;
     }
-    const l2Host = getPtHost(l1e.and(PA_MASK), false);
+    const l2Host = getPtHost(l1e.and(PA_MASK), null);
     if (l2Host === undefined) {
         return `l1[${i1}]=0x${l1e.toString(16)} l2Host=missing`;
     }
@@ -882,7 +972,7 @@ function explainGuestVa(va) {
     if (l2Type !== 3) {
         return `l2[${i2}]=0x${l2e.toString(16)}`;
     }
-    const l3Host = getPtHost(l2e.and(PA_MASK), false);
+    const l3Host = getPtHost(l2e.and(PA_MASK), null);
     if (l3Host === undefined) {
         return `l2[${i2}]=0x${l2e.toString(16)} l3Host=missing`;
     }
@@ -894,10 +984,14 @@ function explainGuestVa(va) {
 }
 
 /**
- * Read guest register X0..X30, SP_EL0, and construct libYuzu-compatible regs + thiz.
+ * Read guest registers `X0..X30` and `SP_EL0` from `vcpu`, populate `thiz.context` and
+ * `thiz.returnAddress`, and return a `libYuzu.js`-compatible register array (`regs[0..32]`).
+ * @param {UInt64} vcpu AppleHv vCPU handle
+ * @param {UInt64} guestPc Guest virtual address of the hooked instruction
+ * @param {{ context: Record<string, any>, returnAddress?: number }} thiz Invocation `this` object
+ * @returns {Array<{ _vm: number, _rawVm: UInt64, value: NativePointer, vm: number, save: () => any }>}
  */
 function buildGuestRegs(vcpu, guestPc, thiz) {
-    const localRegBuf = Memory.alloc(8);
     const regs = new Array(33);
     const makeReg = (idx, initU64, isSysSp) => ({
         _vm: initU64.toNumber(),
@@ -914,7 +1008,8 @@ function buildGuestRegs(vcpu, guestPc, thiz) {
             return this._vm;
         },
         save() {
-            const u = this._rawVm !== undefined ? this._rawVm : uint64(this._vm);
+            const u = this._vm !== this._rawVm.toNumber() ? uint64(this._vm) : this._rawVm;
+            this._rawVm = u;
             if (isSysSp) {
                 hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_SP_EL0, u);
             } else if (idx < 31) {
@@ -925,11 +1020,11 @@ function buildGuestRegs(vcpu, guestPc, thiz) {
     });
 
     for (let i = 0; i < 31; i++) {
-        hv_vcpu_get_reg(vcpu, i, localRegBuf);
-        regs[i] = makeReg(i, localRegBuf.readU64(), false);
+        hv_vcpu_get_reg(vcpu, i, regBuf);
+        regs[i] = makeReg(i, regBuf.readU64(), false);
     }
-    hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_SP_EL0, localRegBuf);
-    regs[31] = makeReg(31, localRegBuf.readU64(), true);
+    hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_SP_EL0, regBuf);
+    regs[31] = makeReg(31, regBuf.readU64(), true);
     regs[32] = makeReg(32, guestPc, false);
 
     thiz.returnAddress = regs[30]._vm;
@@ -1022,7 +1117,10 @@ function relocateTrampolineInsn(insn, guestVa, trampGuestVa) {
 }
 
 /**
- * Patch a single guest instruction using `rel` (offset from main NSO base) and guest VA.
+ * Patch a single guest instruction at `mainGuestBase + rel` with `SVC #0x4147`, installing
+ * its relocated instruction and return branch into a reserved page-0 trampoline slot.
+ * @param {number} rel 4-byte-aligned offset from the `main` NSO base
+ * @param {Function} op Hook callback invoked with `(regs)` when the guest executes this address
  */
 function installGuestHook(rel, op) {
     const guestVa = mainGuestBase.add(rel);
@@ -1030,6 +1128,11 @@ function installGuestHook(rel, op) {
     if (patchedHooks.has(key)) {
         patchedHooks.get(key).op = op;
         return;
+    }
+
+    const tableIdx = nativeHookCount.readU32();
+    if (tableIdx >= MAX_HOOKS) {
+        throw new Error('Maximum AppleHv hook count (' + MAX_HOOKS + ') exceeded');
     }
 
     const hostAddr = mainDramHost.add(rel);
@@ -1070,15 +1173,11 @@ function installGuestHook(rel, op) {
         flushIcache(trampHost, 8);
     }
 
-    const tableIdx = nativeHookCount.readU32();
-    if (tableIdx < MAX_HOOKS) {
-        const rec = nativeHookTable.add(tableIdx * HOOK_ENTRY_SIZE);
-        rec.add(0x00).writeU64(uint64(hostAddr.toString()));
-        rec.add(0x08).writeU64(uint64(trampHost.toString()));
-        rec.add(0x10).writeU32(origInsn);
-        rec.add(0x14).writeU32(0);
-        nativeHookCount.writeU32(tableIdx + 1);
-    }
+    const rec = nativeHookTable.add(tableIdx * HOOK_ENTRY_SIZE);
+    rec.add(0x00).writeU64(uint64(hostAddr.toString()));
+    rec.add(0x08).writeU32(origInsn);
+    rec.add(0x0c).writeU32(0);
+    nativeHookCount.writeU32(tableIdx + 1);
 
     // Publish dispatch entry BEFORE making SVC visible in guest memory so concurrent vCPUs
     // trapping during flushIcache (which yields Frida's JS lock) never see an unmatched SVC.
@@ -1094,12 +1193,29 @@ function installGuestHook(rel, op) {
     hostAddr.writeU32(SVC_HOOK_INSN);
     flushIcache(hostAddr, 4);
 
-    debugLog(
-        'AppleHv hook installed: guest=0x' + guestVa.toString(16) +
-        ' host=' + hostAddr +
-        ' orig=0x' + origInsn.toString(16).padStart(8, '0') +
-        ' tramp=0x' + trampGuestVa.toString(16)
-    );
+    console.log('Attach:', ptr(guestVa.toString()), hostAddr);
+    if (isDebug()) {
+        console.log(
+            'AppleHv hook installed: guest=0x' + guestVa.toString(16) +
+            ' host=' + hostAddr +
+            ' orig=0x' + origInsn.toString(16).padStart(8, '0') +
+            ' tramp=0x' + trampGuestVa.toString(16)
+        );
+    }
+}
+
+/**
+ * Install a single guest hook with isolated error handling and trampoline cleanup.
+ * @param {number} rel
+ * @param {Function} op
+ */
+function tryInstallGuestHook(rel, op) {
+    try {
+        installGuestHook(rel, op);
+    } catch (e) {
+        reusedTramps.delete(rel);
+        console.error('Failed to install guest hook at rel=0x' + rel.toString(16) + ':', e);
+    }
 }
 
 /**
@@ -1128,15 +1244,14 @@ function installHvSvcHook() {
             try {
                 entry.op.call(thiz, regs);
             } catch (e) {
-                const diagBuf = Memory.alloc(8);
-                hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_TTBR0_EL1, diagBuf);
-                const curTtbr0 = diagBuf.readU64();
+                const rc = hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_TTBR0_EL1, regBuf);
+                const curTtbr0 = rc === 0 ? '0x' + regBuf.readU64().toString(16) : 'err(' + rc + ')';
                 const regSummary = [0, 1, 2, 3, 4]
                     .map((i) => `x${i}=0x${regs[i]._rawVm.toString(16)}(${explainGuestVa(regs[i]._rawVm)})`)
                     .join(' ');
                 console.error(
                     'Hook handler error at 0x' + guestPc.toString(16) +
-                    ' ttbr0=0x' + curTtbr0.toString(16) +
+                    ' ttbr0=' + curTtbr0 +
                     ' (cached=0x' + (ttbr0Ipa ? ttbr0Ipa.toString(16) : 'null') + '):',
                     e,
                     regSummary
@@ -1148,28 +1263,28 @@ function installHvSvcHook() {
         ['uint64', 'uint64']
     );
 
-    const ttbr0InitFlag = Memory.alloc(4);
-    ttbr0InitFlag.writeU32(0);
-    const ttbr0InitLock = Memory.alloc(8);
-    ttbr0InitLock.writeU64(0);
-
-    const onTtbr0InitCb = new NativeCallback(
+    ttbr0InitCallback = new NativeCallback(
         (vcpuVal) => {
             if (mainGuestBase === null) {
                 try {
                     const vcpu = uint64(vcpuVal.toString());
-                    hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_TTBR0_EL1, regBuf);
+                    const rc = hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_TTBR0_EL1, regBuf);
+                    if (rc !== 0) {
+                        throw new Error('hv_vcpu_get_sys_reg(TTBR0_EL1) failed with rc=' + rc);
+                    }
                     ttbr0Ipa = regBuf.readU64();
                     refreshIpaToHostFromRoot();
                     if (mainGuestBase === null) {
                         throw new Error('Failed to map main NSO DRAM offset 0x' + mainDramOffset.toString(16) + ' in TTBR0_EL1');
                     }
-                    debugLog(
-                        'TTBR0_EL1 resolved: ipa=0x' + ttbr0Ipa.toString(16) +
-                        ' host=' + ttbr0Host +
-                        ' pages=' + ipaToHost.size +
-                        ' mainGuestBase=0x' + mainGuestBase.toString(16)
-                    );
+                    if (isDebug()) {
+                        console.log(
+                            'TTBR0_EL1 resolved: ipa=0x' + ttbr0Ipa.toString(16) +
+                            ' host=' + ttbr0Host +
+                            ' pages=' + ipaToHost.size +
+                            ' mainGuestBase=0x' + mainGuestBase.toString(16)
+                        );
+                    }
                 } catch (e) {
                     ttbr0DiscoveryAttempts += 1;
                     console.error(
@@ -1188,42 +1303,38 @@ function installHvSvcHook() {
             // permanently (e.g., unsupported BL) so discovery is never retried in a loop.
             while (pendingHookEntries.length > 0) {
                 const [rel, op] = pendingHookEntries.shift();
-                const vaKey = mainGuestBase.add(rel).toString(10);
-                try {
-                    operations[vaKey] = op;
-                    installGuestHook(rel, op);
-                } catch (e) {
-                    delete operations[vaKey];
-                    reusedTramps.delete(rel);
-                    console.error('Failed to install guest hook at rel=0x' + rel.toString(16) + ':', e);
-                }
+                tryInstallGuestHook(rel, op);
             }
             return 1;
         },
         'int',
         ['uint64']
     );
-    // Pin callback, flag, and lock on globalThis so Frida's GC never collects them while svcCModule holds pointers.
-    globalThis._appleHvTtbr0InitCb = onTtbr0InitCb;
-    globalThis._appleHvTtbr0InitFlag = ttbr0InitFlag;
-    globalThis._appleHvTtbr0InitLock = ttbr0InitLock;
 
     svcCModule = new CModule(`
 #include <gum/guminterceptor.h>
 
+#define MAX_HOOKS ${MAX_HOOKS}u
+#define HV_SYS_REG_ELR_EL1 0x${HV_SYS_REG_ELR_EL1.toString(16)}u
+#define HV_SYS_REG_ESR_EL1 0x${HV_SYS_REG_ESR_EL1.toString(16)}u
+#define ESR_EC_SVC64 0x${ESR_EC_SVC64.toString(16)}u
+#define ESR_MRS_XZR_TPIDRRO_EL0 0x${ESR_MRS_XZR_TPIDRRO_EL0.toString(16)}u
+#define SVC_HOOK_ID 0x${SVC_HOOK_ID.toString(16)}u
+#define SVC_HOOK_INSN 0x${SVC_HOOK_INSN.toString(16)}u
+
 typedef struct {
     guint64 vcpu;
+    guint64 elr_vcpu;
     guint64 * elr_ptr;
     guint64 * esr_ptr;
 } SvcThreadState;
 
 typedef struct {
-    guint8 is_esr;
+    guint8 reg_kind; /* 0 = other, 1 = ELR_EL1, 2 = ESR_EL1 */
 } SvcInvState;
 
 typedef struct {
     guint64 host_addr;
-    guint64 tramp_host;
     guint32 orig_insn;
     guint32 restored;
 } HookEntry;
@@ -1240,17 +1351,19 @@ extern void unfair_unlock(gpointer lock);
 
 void finalize(void) {
     guint32 n = hook_count;
+    if (n > MAX_HOOKS)
+        n = MAX_HOOKS;
     for (guint32 i = 0; i < n; i++) {
         HookEntry * e = &hook_table[i];
         if (e->restored == 0 && e->host_addr != 0) {
             e->restored = 1;
             volatile guint32 * host = (volatile guint32 *)(guintptr)e->host_addr;
-            if (*host == 0x${SVC_HOOK_INSN.toString(16)}u) {
+            if (*host == SVC_HOOK_INSN) {
                 *host = e->orig_insn;
                 if (icache_invalidate != NULL)
                     icache_invalidate((gpointer)host, 4);
             }
-            /* Keep [relocatedInsn, branchBack] in tramp_host intact after restoring
+            /* Keep [relocatedInsn, branchBack] in trampoline intact after restoring
              * orig_insn so any vCPU already redirected there finishes without UDF #0. */
         }
     }
@@ -1259,15 +1372,14 @@ void finalize(void) {
 void onEnter(GumInvocationContext * ic) {
     SvcInvState * inv = (SvcInvState *)gum_invocation_context_get_listener_invocation_data(ic, sizeof(SvcInvState));
     guint32 sys_reg = (guint32)(guintptr)gum_invocation_context_get_nth_argument(ic, 1);
-    if (sys_reg != 0xc201u && sys_reg != 0xc290u) {
-        inv->is_esr = 0;
+    if (sys_reg != HV_SYS_REG_ELR_EL1 && sys_reg != HV_SYS_REG_ESR_EL1) {
+        inv->reg_kind = 0;
         return;
     }
 
     SvcThreadState * st = (SvcThreadState *)gum_invocation_context_get_listener_thread_data(ic, sizeof(SvcThreadState));
     guint64 vcpu = (guint64)(guintptr)gum_invocation_context_get_nth_argument(ic, 0);
     guint64 * val_ptr = (guint64 *)gum_invocation_context_get_nth_argument(ic, 2);
-    st->vcpu = vcpu;
     if (ttbr0_inited == 0) {
         if (unfair_lock != NULL)
             unfair_lock((gpointer)init_lock);
@@ -1278,29 +1390,40 @@ void onEnter(GumInvocationContext * ic) {
         if (unfair_unlock != NULL)
             unfair_unlock((gpointer)init_lock);
     }
-    if (sys_reg == 0xc201u) {
+    if (sys_reg == HV_SYS_REG_ELR_EL1) {
         st->elr_ptr = val_ptr;
-        inv->is_esr = 0;
+        st->elr_vcpu = vcpu;
+        inv->reg_kind = 1;
     } else {
         st->esr_ptr = val_ptr;
-        inv->is_esr = 1;
+        st->vcpu = vcpu;
+        inv->reg_kind = 2;
     }
 }
 
 void onLeave(GumInvocationContext * ic) {
     SvcInvState * inv = (SvcInvState *)gum_invocation_context_get_listener_invocation_data(ic, sizeof(SvcInvState));
-    if (!inv->is_esr)
+    if (inv->reg_kind == 0)
         return;
 
     SvcThreadState * st = (SvcThreadState *)gum_invocation_context_get_listener_thread_data(ic, sizeof(SvcThreadState));
+    gint32 ret = (gint32)(guintptr)gum_invocation_context_get_return_value(ic);
+    if (inv->reg_kind == 1) {
+        if (ret != 0)
+            st->elr_ptr = NULL;
+        return;
+    }
+
     guint64 * esr_ptr = st->esr_ptr;
     guint64 * elr_ptr = st->elr_ptr;
+    guint64 elr_vcpu = st->elr_vcpu;
     st->esr_ptr = NULL;
-    if (esr_ptr == NULL || elr_ptr == NULL)
+    st->elr_ptr = NULL;
+    if (ret != 0 || esr_ptr == NULL || elr_ptr == NULL || elr_vcpu != st->vcpu)
         return;
 
     guint64 esr = *esr_ptr;
-    if ((esr >> 26) != 0x15u || (esr & 0xffffu) != 0x${SVC_HOOK_ID.toString(16)}u)
+    if ((esr >> 26) != ESR_EC_SVC64 || (esr & 0xffffu) != SVC_HOOK_ID)
         return;
 
     guint64 guest_pc = (*elr_ptr) - 4;
@@ -1309,12 +1432,12 @@ void onLeave(GumInvocationContext * ic) {
         /* Redirect HvExecutionContext to emulate a no-op MRS XZR, TPIDRRO_EL0
          * and advance ELR_EL1 = (tramp_va - 4) + 4 = tramp_va via its own path. */
         *elr_ptr = tramp_va - 4;
-        *esr_ptr = 0x6030fbe1u;
+        *esr_ptr = ESR_MRS_XZR_TPIDRRO_EL0;
     }
 }
 `, {
         on_agent_svc: jsAgentCallback,
-        on_ttbr0_init: onTtbr0InitCb,
+        on_ttbr0_init: ttbr0InitCallback,
         hook_table: nativeHookTable,
         hook_count: nativeHookCount,
         icache_invalidate: sysIcacheInvalidatePtr ?? NULL,
@@ -1328,7 +1451,9 @@ void onLeave(GumInvocationContext * ic) {
         onEnter: svcCModule.onEnter,
         onLeave: svcCModule.onLeave,
     });
-    debugLog('AppleHv Hypervisor hook attached at hv_vcpu_get_sys_reg:', hv_vcpu_get_sys_reg_ptr);
+    if (isDebug()) {
+        console.log('AppleHv Hypervisor hook attached at hv_vcpu_get_sys_reg:', hv_vcpu_get_sys_reg_ptr);
+    }
 }
 
 /**
@@ -1339,10 +1464,10 @@ function restoreAllHooks() {
         try {
             if (entry.tableIdx < MAX_HOOKS) {
                 const rec = nativeHookTable.add(entry.tableIdx * HOOK_ENTRY_SIZE);
-                if (rec.add(0x14).readU32() !== 0) {
+                if (rec.add(0x0c).readU32() !== 0) {
                     continue;
                 }
-                rec.add(0x14).writeU32(1);
+                rec.add(0x0c).writeU32(1);
             }
             if (entry.hostAddr.readU32() === SVC_HOOK_INSN) {
                 entry.hostAddr.writeU32(entry.origInsn);
@@ -1356,7 +1481,7 @@ function restoreAllHooks() {
     patchedHooks.clear();
 }
 
-Script.bindWeak(operations, restoreAllHooks);
+Script.bindWeak(patchedHooks, restoreAllHooks);
 if (typeof rpc !== 'undefined' && rpc.exports) {
     const prevDispose = rpc.exports.dispose;
     rpc.exports.dispose = function () {
@@ -1368,28 +1493,62 @@ if (typeof rpc !== 'undefined' && rpc.exports) {
 }
 
 /**
- * @param {Record<string, Function>} object
- * @param {string=} dfVer
+ * Register AppleHv hooks for the booted Switch `main` NSO at relative offsets from its base.
+ * Supports optional version lookup via `dfVer` and nested `0100...` title-ID maps (without
+ * mutating the caller's object), while skipping unsupported `H...` JIT hash hooks and invalid
+ * or unaligned offsets.
+ * @param {Record<string, Function|Record<string, Function>>} object Map of relative offsets (or version/title-ID maps) to hook callbacks
+ * @param {string=} dfVer Optional game version key to select from `object`
  */
 function setHook(object, dfVer) {
-    if (dfVer !== undefined) {
+    if (globalThis.ARM === true) {
+        throw new Error('libRyujinxAppleHv.js does not support 32-bit ARM Switch titles (globalThis.ARM = true)');
+    }
+
+    if (dfVer !== undefined && dfVer !== null && object && typeof object === 'object') {
         object = object[dfVer];
+    }
+
+    if (!object || typeof object !== 'object') {
+        console.error('setHook: invalid or missing hook table' + (dfVer ? ' for version ' + dfVer : ''));
+        return;
     }
 
     const relativeOffsets = [];
     const entries = [];
-    for (const key in object) {
-        if (!Object.prototype.hasOwnProperty.call(object, key)) {
-            continue;
+    const collectEntries = (map) => {
+        for (const key in map) {
+            if (!Object.prototype.hasOwnProperty.call(map, key)) {
+                continue;
+            }
+            const val = map[key];
+            if (key.startsWith('0100') && val && typeof val === 'object') {
+                collectEntries(val);
+                continue;
+            }
+            if (key.startsWith('H')) {
+                console.error('Skip: ' + key + ', Ryujinx JIT hash hooks are not supported on AppleHv.');
+                continue;
+            }
+            if (typeof val !== 'function') {
+                continue;
+            }
+            let rel;
+            try {
+                rel = uint64(key).toNumber();
+            } catch (_) {
+                console.error('Skip: invalid hook offset ' + key);
+                continue;
+            }
+            if (!Number.isSafeInteger(rel) || rel < 0 || (rel & 3) !== 0) {
+                console.error('Skip: unaligned or out-of-range hook offset ' + key);
+                continue;
+            }
+            relativeOffsets.push(rel);
+            entries.push([rel, val]);
         }
-        if (key.startsWith('H')) {
-            console.error('Skip: ' + key + ', Ryujinx JIT hash hooks are not supported on AppleHv.');
-            continue;
-        }
-        const rel = uint64(key).toNumber();
-        relativeOffsets.push(rel);
-        entries.push([rel, object[key]]);
-    }
+    };
+    collectEntries(object);
 
     if (globalThis.gameVer) {
         console.warn('Game version: ' + globalThis.gameVer);
@@ -1403,13 +1562,12 @@ function setHook(object, dfVer) {
     const { host } = findMainNsoDram(relativeOffsets);
 
     if (mainGuestBase !== null) {
-        const unpatchedRels = relativeOffsets.filter(
-            (rel) => !patchedHooks.has(mainGuestBase.add(rel).toString(10))
-        );
+        const unpatchedRels = Array.from(new Set(
+            relativeOffsets.filter((rel) => !patchedHooks.has(mainGuestBase.add(rel).toString(10)))
+        ));
         ensureTrampolineArena(host, unpatchedRels);
         for (const [rel, op] of entries) {
-            operations[mainGuestBase.add(rel).toString(10)] = op;
-            installGuestHook(rel, op);
+            tryInstallGuestHook(rel, op);
         }
     } else {
         const distinctRels = Array.from(new Set([
@@ -1419,6 +1577,10 @@ function setHook(object, dfVer) {
         ensureTrampolineArena(host, distinctRels);
         pendingHookEntries.push(...entries);
         installHvSvcHook();
+        if (ttbr0DiscoveryAttempts >= MAX_TTBR0_DISCOVERY_ATTEMPTS) {
+            ttbr0DiscoveryAttempts = 0;
+            ttbr0InitFlag.writeU32(0);
+        }
     }
 }
 
