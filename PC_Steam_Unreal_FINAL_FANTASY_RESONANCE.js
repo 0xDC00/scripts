@@ -12,7 +12,9 @@ const LOG_UI = false; // Enable to discover widget contexts.
 const OFFSET_BODY = 0x588;
 const OFFSET_SPEAKER = 0x658;
 
-trans.replace(text => text.replace(/\r\n?/g, "\n").trim() || null);
+trans.replace(text => text
+    .replace(/<text\s+color="[^"]+">([\s\S]*?)<\/>/g, "$1")
+    .replace(/\r\n?/g, "\n").trim() || null);
 
 const genericHandler = trans.send(text => text, "200+");
 const scrollHandler = trans.send(text => text, 200);
