@@ -352,8 +352,6 @@ function readFTextString(address) {
 
 function readFTextStringUE5(address) {
     const data = address.readPointer();
-    if (data.isNull()) return '';
-
     const history = data.add(0x18).readPointer();
     const owner = data.add(0x20).readPointer();
     let str = data.add(0x20);
