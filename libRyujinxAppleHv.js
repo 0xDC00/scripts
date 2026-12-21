@@ -325,8 +325,8 @@ function findMainNsoDram(sampleOffsets) {
 }
 
 /**
- * Reserve 8-byte executable trampoline slots inside verified unused header padding
- * between `MOD0` (`modOff + 0x1c`) and the initial `B _start` target on page 0 of `main`.
+ * Reserve 8-byte executable trampoline slots inside verified unused header/alignment padding
+ * immediately following `MOD0` (`modOff + 0x1c`) before the first `.text` instruction on page 0.
  */
 function ensureTrampolineArena(mainHost, maxHookOff, neededCount) {
     if (trampSlots.length >= neededCount) {
@@ -336,28 +336,32 @@ function ensureTrampolineArena(mainHost, maxHookOff, neededCount) {
     const w0 = mainHost.readU32();
     const modOff = mainHost.add(4).readU32();
     const isForwardB = ((w0 & 0xfe000000) >>> 0) === 0x14000000;
+    const isEmptyOrNopW0 = w0 === 0 || w0 === 0xd503201f;
     const hasMod0 = modOff >= 8 && modOff <= 0x100 && mainHost.add(modOff).readU32() === 0x30444f4d;
-    if (!isForwardB || !hasMod0) {
+    if ((!isForwardB && !isEmptyOrNopW0) || !hasMod0) {
         throw new Error(
             'Cannot verify unused NSO header padding in page 0 (w0=0x' +
             w0.toString(16) + ', modOff=0x' + modOff.toString(16) + ')'
         );
     }
 
-    const bTargetOff = (w0 & 0x03ffffff) * 4;
     const padStart = modOff + 0x1c;
-    const padEnd = Math.min(0x1000, bTargetOff);
+    const padLimit = isForwardB ? Math.min(0x1000, (w0 & 0x03ffffff) * 4) : 0x1000;
+
+    // Scan only the contiguous zero-padded gap directly after MOD0, stopping at the
+    // first non-zero word so no code or literal pools in `.text` are ever touched.
+    let zeroRunEnd = padStart;
+    while (zeroRunEnd + 4 <= padLimit && mainHost.add(zeroRunEnd).readU32() === 0) {
+        zeroRunEnd += 4;
+    }
 
     const isSlotReserved = (addr) =>
         trampSlots.some((s) => addr.compare(s.add(8)) < 0 && addr.add(8).compare(s) > 0);
-    const isFreeSlot = (addr) =>
-        !isSlotReserved(addr) && addr.readU32() === 0 && addr.add(4).readU32() === 0;
 
-    for (let off = padStart; off <= padEnd - 8; off += 4) {
+    for (let off = padStart; off + 8 <= zeroRunEnd; off += 8) {
         const cand = mainHost.add(off);
-        if (isFreeSlot(cand)) {
+        if (!isSlotReserved(cand)) {
             trampSlots.push(cand);
-            off += 4;
             if (trampSlots.length >= neededCount) {
                 return;
             }
@@ -366,7 +370,7 @@ function ensureTrampolineArena(mainHost, maxHookOff, neededCount) {
 
     throw new Error(
         'Failed to reserve ' + neededCount + ' 8-byte trampoline slot(s) in NSO page-0 padding [0x' +
-        padStart.toString(16) + ', 0x' + padEnd.toString(16) + ')'
+        padStart.toString(16) + ', 0x' + zeroRunEnd.toString(16) + ')'
     );
 }
 
