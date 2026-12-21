@@ -22,7 +22,10 @@ const talkWindow = {
         const thiz = this.thiz;
         const ctx = UE.getObjectFullName(thiz);
         if (!ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkWindow_C") &&
-            !ctx.endsWith(".WBP_Chat_C.WidgetTree.WBP_ChatWindow_C")) {
+            !ctx.endsWith(".WBP_Chat_C.WidgetTree.WBP_ChatWindow_C") &&
+            !ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkEvent_Caption_OP_C") &&
+            !ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkEvent_Caption_telop_C") &&
+            !ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkEvent_Caption_C")) {
             if (LOG_UI) logUI(ctx, thiz.add(OFFSET_BODY));
             return;
         }
