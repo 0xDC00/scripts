@@ -12,7 +12,7 @@ const LOG_UI = false; // Enable to discover widget contexts.
 const OFFSET_BODY = 0x588;
 const OFFSET_SPEAKER = 0x658;
 
-trans.replace(text => text.replace(/\r\n?/g, "\n"));
+trans.replace(text => text.replace(/\r\n?/g, "\n").trim());
 
 const sendPage = trans.send(text => text, "200+");
 
@@ -31,9 +31,9 @@ const talkWindow = {
             if (LOG_UI) logUI(ctx, thiz.add(OFFSET_BODY));
             return;
         }
-        const body = thiz.add(OFFSET_BODY).readFTextStringUE5().trim();
+        const body = thiz.add(OFFSET_BODY).readFTextStringUE5();
         if (!body) return;
-        const speaker = thiz.add(OFFSET_SPEAKER).readFTextStringUE5().trim();
+        const speaker = thiz.add(OFFSET_SPEAKER).readFTextStringUE5();
         sendPage(speaker ? speaker + "\n" + body : body);
     }
 };
@@ -53,12 +53,12 @@ UE.setHook("/Script/UMG.TextBlock:SetText", {
     onLeave() {
         const ctx = UE.getObjectFullName(this.thiz);
         if (ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Text_Title")) {
-            const title = this.thiz.add(0x188).readFTextStringUE5().trim();
+            const title = this.thiz.add(0x188).readFTextStringUE5();
             if (title) sendPage(title);
             return;
         }
         if (!ctx.endsWith(".WBP_TitleLayout_C.WidgetTree.CommonTextBlock")) return;
-        const text = this.thiz.add(0x188).readFTextStringUE5().trim();
+        const text = this.thiz.add(0x188).readFTextStringUE5();
         if (text) sendTitle(text);
     }
 });
@@ -75,7 +75,7 @@ UE.setHook("/Script/UMG.RichTextBlock:SetText", {
             return;
         }
         const body = field.readFTextStringUE5()
-            .replace(/<IA\s+tag="[^"]+"\s*\/>/g, "▢").trim();
+            .replace(/<IA\s+tag="[^"]+"\s*\/>/g, "▢");
         if (body) sendPage(body);
     }
 });
