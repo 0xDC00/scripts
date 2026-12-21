@@ -312,8 +312,8 @@ function setHook(fullName, callbackOrProbe) {
 }
 
 function readDisplayString(str) {
-    const num = str.add(POINTER_SIZE).readS32();
-    return num <= 1 ? '' : str.readPointer().readUtf16String(num - 1);
+    const data = str.readPointer();
+    return data.isNull() ? '' : data.readUtf16String();
 }
 
 function readFTextString(address) {
