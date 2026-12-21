@@ -29,11 +29,15 @@ const talkWindow = source => ({
             !ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkEvent_Caption_OP_C") &&
             !ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkEvent_Caption_telop_C") &&
             !ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkEvent_Caption_C")) {
-            if (LOG_UI) logUI(source, ctx, thiz.add(OFFSET_BODY));
+            if (LOG_UI) {
+                logUI(source, ctx, thiz.add(OFFSET_BODY));
+            }
             return;
         }
         const body = thiz.add(OFFSET_BODY).readFTextStringUE5();
-        if (!body) return;
+        if (!body) {
+            return;
+        }
         const speaker = thiz.add(OFFSET_SPEAKER).readFTextStringUE5();
         genericHandler(speaker ? speaker + "\n" + body : body);
     }
@@ -49,16 +53,25 @@ const setters = new Set();
 UE.setHook("/Script/UMG.TextBlock:SetText", {
     onEnter(args) {
         this.thiz = args[0];
-        if (LOG_UI) hookNativeLogger(this.thiz);
+        if (LOG_UI) {
+            hookNativeLogger(this.thiz);
+        }
     },
     onLeave() {
         const ctx = UE.getObjectFullName(this.thiz);
         const isDifficulty = ctx.endsWith(".WBP_TitleLayout_C.WidgetTree.CommonTextBlock");
-        if (!isDifficulty && !ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Text_Title")) return;
+        if (!isDifficulty && !ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Text_Title")) {
+            return;
+        }
         const text = this.thiz.add(0x188).readFTextStringUE5();
-        if (!text) return;
-        if (isDifficulty) scrollHandler(text);
-        else genericHandler(text);
+        if (!text) {
+            return;
+        }
+        if (isDifficulty) {
+            scrollHandler(text);
+        } else {
+            genericHandler(text);
+        }
     }
 });
 
@@ -72,20 +85,29 @@ UE.setHook("/Script/UMG.RichTextBlock:SetText", {
         const isSkill = ctx.endsWith(".WBP_BattleLayout_C.WidgetTree.WBP_Btl_SkillMsg.WidgetTree.Text") ||
             ctx.endsWith(".WBP_Tooltip.WidgetTree.WBP_Tooltip_Skill_C.WidgetTree.Text_Description");
         if (!isSkill && !ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Text_Description")) {
-            if (LOG_UI) logUI("RichTextBlock:SetText", ctx, field);
+            if (LOG_UI) {
+                logUI("RichTextBlock:SetText", ctx, field);
+            }
             return;
         }
         const body = field.readFTextStringUE5()
             .replace(/<IA\s+tag="[^"]+"\s*\/>/g, "▢");
-        if (!body) return;
-        if (isSkill) scrollHandler(body);
-        else genericHandler(body);
+        if (!body) {
+            return;
+        }
+        if (isSkill) {
+            scrollHandler(body);
+        } else {
+            genericHandler(body);
+        }
     }
 });
 
 function hookNativeLogger(thiz) {
     const setter = thiz.readPointer().add(0x358).readPointer();
-    if (setters.has(setter.toString())) return;
+    if (setters.has(setter.toString())) {
+        return;
+    }
     setters.add(setter.toString());
     Interceptor.attach(setter, {
         onEnter(args) {
@@ -102,7 +124,9 @@ function hookNativeLogger(thiz) {
 
 function logUI(source, ctx, field) {
     const text = field.readFTextStringUE5();
-    if (!text) return;
+    if (!text) {
+        return;
+    }
     console.warn(`[${source}] ctx:${JSON.stringify(ctx)}`);
     console.warn(`[${source}] ctxStr:${JSON.stringify(text)}\n`);
 }
