@@ -19,8 +19,8 @@ const chapterHandler = trans.send(text => text, "200+ +");
 const scrollHandler = trans.send(text => text, 200);
 
 const activeWindows = new Set();
-let speakerWindow;
-let speaker;
+let speakerWindow = NULL;
+let speaker = "";
 
 function sendDialogue(thiz) {
     const body = thiz.add(0x588).readFTextStringUE5();
