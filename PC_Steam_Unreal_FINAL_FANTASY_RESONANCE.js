@@ -38,8 +38,6 @@ UE.setHook("/Script/mucha.CPP_WBP_TalkWindow:HandleOpenAnimationFinished", talkW
 UE.setHook("/Script/mucha.CPP_WBP_TalkWindow:Reflect", talkWindow);
 
 const sendTitle = trans.send(text => text, 200);
-const titleContext = ".WBP_TitleLayout_C.WidgetTree.CommonTextBlock";
-const tutorialContext = ".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.";
 const sendTutorial = trans.send(text => text, "200+");
 const tutorialKeys = { Unit_Move: "WASD", Unit_Dash: "L Shift" };
 const setters = new Set();
@@ -51,12 +49,12 @@ UE.setHook("/Script/UMG.TextBlock:SetText", {
     },
     onLeave() {
         const ctx = UE.getObjectFullName(this.thiz);
-        if (ctx.endsWith(tutorialContext + "Text_Title")) {
+        if (ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Text_Title")) {
             const title = this.thiz.add(0x188).readFTextStringUE5().trim();
             if (title) sendTutorial(title);
             return;
         }
-        if (!ctx.endsWith(titleContext)) return;
+        if (!ctx.endsWith(".WBP_TitleLayout_C.WidgetTree.CommonTextBlock")) return;
         const text = this.thiz.add(0x188).readFTextStringUE5().replace(/\r\n?/g, "\n").trim();
         if (text) sendTitle(text);
     }
@@ -69,7 +67,7 @@ UE.setHook("/Script/UMG.RichTextBlock:SetText", {
     onLeave() {
         const ctx = UE.getObjectFullName(this.thiz);
         const field = this.thiz.add(0x188);
-        if (!ctx.endsWith(tutorialContext + "Text_Description")) {
+        if (!ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Text_Description")) {
             if (LOG_UI) logUI(ctx, field);
             return;
         }
@@ -87,7 +85,12 @@ function hookNativeLogger(thiz) {
     Interceptor.attach(setter, {
         onEnter(args) {
             const ctx = UE.getObjectFullName(args[0]);
-            if (!ctx.endsWith(titleContext) && !ctx.includes(tutorialContext)) logUI(ctx, args[1]);
+            if (!ctx.endsWith(".WBP_TitleLayout_C.WidgetTree.CommonTextBlock") &&
+                !ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Text_Title") &&
+                !ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Text_Description") &&
+                !ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Page")) {
+                logUI(ctx, args[1]);
+            }
         }
     });
 }
