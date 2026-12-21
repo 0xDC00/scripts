@@ -12,7 +12,11 @@ const LOG_UI = false; // Enable to discover widget contexts.
 const OFFSET_BODY = 0x588;
 const OFFSET_SPEAKER = 0x658;
 
-const sendPage = trans.send(page => page, "200+");
+function replaceButtons(text) {
+    return text.replace(/<IA\s+tag="[^"]+"\s*\/>|<IM\d+>/g, "▢");
+}
+
+const sendPage = trans.send(replaceButtons, "200+");
 
 const talkWindow = {
     onEnter(args) {
@@ -40,8 +44,7 @@ const talkWindow = {
 UE.setHook("/Script/mucha.CPP_WBP_TalkWindow:HandleOpenAnimationFinished", talkWindow);
 UE.setHook("/Script/mucha.CPP_WBP_TalkWindow:Reflect", talkWindow);
 
-const sendTitle = trans.send(text => text, 200);
-const tutorialKeys = { Unit_Move: "WASD", Unit_Dash: "L Shift" };
+const sendTitle = trans.send(replaceButtons, 200);
 const setters = new Set();
 
 UE.setHook("/Script/UMG.TextBlock:SetText", {
@@ -73,9 +76,7 @@ UE.setHook("/Script/UMG.RichTextBlock:SetText", {
             if (LOG_UI) logUI(ctx, field);
             return;
         }
-        const body = field.readFTextStringUE5()
-            .replace(/<IA tag="([^"]+)"\s*\/>/g, (_, tag) => "[" + (tutorialKeys[tag] || tag) + "]")
-            .replace(/\r\n?/g, "\n").trim();
+        const body = field.readFTextStringUE5().replace(/\r\n?/g, "\n").trim();
         if (body) sendPage(body);
     }
 });
