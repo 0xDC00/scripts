@@ -317,14 +317,7 @@ function readDisplayString(str) {
 }
 
 function readFTextString(address) {
-    try {
-        return readTextData(address.readPointer());
-    } catch {
-        return '';
-    }
-}
-
-function readTextData(data) {
+    const data = address.readPointer();
     if (data.isNull()) return '';
 
     if (POINTER_SIZE === 8) {
