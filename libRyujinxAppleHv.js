@@ -80,6 +80,7 @@ const PA_L2_BLOCK_MASK = uint64('0x0000ffffffe00000');
 
 const MAX_HOOKS = 128;
 const TEXT_TAIL_GUARD_BYTES = 16;
+const NON_MAIN_MODULE_PATHS = new Set(['nnrtld', 'nnsdk', 'sdk', 'multimedia']);
 // Native HookEntry struct layout (16 bytes):
 //   +0x00: uint64 host_addr
 //   +0x08: uint32 orig_insn
@@ -105,6 +106,7 @@ let guestDramRegions = [];
 let mainDramHost = null;
 let mainDramOffset = null;
 let mainGuestBase = null;
+let pendingMainCandidates = [];
 let flatMappingBase = null;
 let ttbr0Ipa = null;
 let ttbr0Host = null;
@@ -285,9 +287,111 @@ function getNsoImageSize(addr) {
 }
 
 /**
+ * Read the Switch NSO `.rodata` `ModulePath` string if `pageHost` starts with a valid header
+ * (`{ u32 zero; u32 len; char ascii[len]; }`), or `null` otherwise.
+ * @param {NativePointer} pageHost Host pointer to a 4KB-aligned page inside an NSO
+ * @returns {string|null}
+ */
+function readModulePathAtPage(pageHost) {
+    try {
+        if (pageHost.readU32() !== 0) {
+            return null;
+        }
+        const len = pageHost.add(4).readU32();
+        if (len < 4 || len > 0x200) {
+            return null;
+        }
+        for (let i = 0; i < len; i++) {
+            const c = pageHost.add(8 + i).readU8();
+            if (c < 0x20 || c > 0x7e) {
+                return null;
+            }
+        }
+        if (8 + len < 0x1000 && pageHost.add(8 + len).readU8() !== 0) {
+            return null;
+        }
+        return pageHost.add(8).readUtf8String(len);
+    } catch (_) {
+        return null;
+    }
+}
+
+/**
+ * Locate the `.rodata` `ModulePath` string of a candidate NSO via `MOD0` + `.dynamic` + `.eh_frame_hdr`.
+ * @param {NativePointer} nsoHost Host pointer to the start of the candidate NSO
+ * @param {number} maxSampleOffset Highest hook offset checked against this NSO
+ * @returns {string|null}
+ */
+function getNsoModulePath(nsoHost, maxSampleOffset) {
+    try {
+        const modOff = nsoHost.add(4).readU32();
+        if (modOff < 8 || modOff > 0x100 || (modOff & 3) !== 0) {
+            return null;
+        }
+        const mod = nsoHost.add(modOff);
+        if (mod.readU32() !== MOD0_MAGIC) {
+            return null;
+        }
+        const dynOff = mod.add(4).readS32();
+        const bssStart = modOff + mod.add(8).readS32();
+        const ehStart = mod.add(16).readS32();
+        const ehEnd = mod.add(20).readS32();
+        const { pltSize, roStartMin } = parseDynamicInfo(nsoHost, modOff, dynOff, ehStart);
+        const lastFnEnd = parseEhFrameLastCodeEnd(nsoHost, modOff, ehStart, ehEnd);
+        const roMinPage = roStartMin > 0 ? ((roStartMin & ~0xfff) >>> 0) : ((bssStart & ~0xfff) >>> 0);
+
+        if (lastFnEnd > 0) {
+            const expectedRoPage = (((lastFnEnd + pltSize + 0xfff) & ~0xfff) >>> 0);
+            for (let delta = 0; delta <= 0x2000; delta += 0x1000) {
+                const candPage = expectedRoPage + delta;
+                if (candPage >= bssStart) {
+                    break;
+                }
+                const mp = readModulePathAtPage(nsoHost.add(candPage));
+                if (mp !== null) {
+                    return mp;
+                }
+            }
+        }
+
+        if (roMinPage >= 0x2000) {
+            const scanStart = Math.max(0x2000, (((maxSampleOffset + 0x1000) & ~0xfff) >>> 0));
+            for (let pOff = scanStart; pOff <= roMinPage; pOff += 0x1000) {
+                const mp = readModulePathAtPage(nsoHost.add(pOff));
+                if (mp !== null) {
+                    return mp;
+                }
+            }
+        }
+    } catch (_) {
+        // Best-effort identification
+    }
+    return null;
+}
+
+/**
+ * Return true if a Switch NSO `ModulePath` identifies a known non-`main` system/SDK module
+ * (`nnrtld`, `nnSdk`, `sdk`, `multimedia`).
+ * @param {string|null} modulePath
+ * @returns {boolean}
+ */
+function isKnownNonMainModulePath(modulePath) {
+    if (!modulePath) {
+        return false;
+    }
+    const base = modulePath.replace(/\\/g, '/').split('/').pop().trim().toLowerCase();
+    const stem = base.replace(/\.(nss|nso|elf|so)$/i, '');
+    return NON_MAIN_MODULE_PATHS.has(stem);
+}
+
+/**
  * Locate the `main` NSO inside the 4GB guest DRAM block (`0x7000000000..0x7100000000`).
+ * If multiple NSOs match `sampleOffsets`, filters out known non-`main` system modules
+ * (`nnrtld`, `nnSdk`, `sdk`, `multimedia`) via `.rodata` `ModulePath`, and if still ambiguous,
+ * stores remaining candidates in `pendingMainCandidates` for exact Switch-ABI guest-VA
+ * disambiguation once `TTBR0_EL1` is resolved.
  * @param {number[]} sampleOffsets Relative offsets from main NSO base to validate
- * @returns {{ host: NativePointer, dramOffset: UInt64 }}
+ * @returns {{ host: NativePointer|null, dramOffset: UInt64|null }}
  */
 function findMainNsoDram(sampleOffsets) {
     if (mainDramHost !== null) {
@@ -354,18 +458,41 @@ function findMainNsoDram(sampleOffsets) {
     if (matched.length === 0) {
         throw new Error('Failed to locate main NSO in guest DRAM. Is the game booted?');
     }
+
+    let narrowed = matched;
     if (matched.length > 1) {
-        throw new Error(
-            'Ambiguous main NSO candidates (' +
-            matched.map((m) => '0x' + m.dramOff.toString(16)).join(', ') +
-            ') matched hook offsets'
-        );
+        const enriched = matched.map((cand) => ({
+            ...cand,
+            modulePath: getNsoModulePath(cand.host, maxSampleOffset),
+        }));
+        const nonSystem = enriched.filter((c) => !isKnownNonMainModulePath(c.modulePath));
+        if (nonSystem.length > 0) {
+            narrowed = nonSystem;
+        } else {
+            narrowed = enriched;
+        }
+        if (isDebug()) {
+            for (const c of enriched) {
+                console.log(
+                    'NSO disambiguation: dram=0x' + c.dramOff.toString(16) +
+                    ' size=0x' + c.imgSz.toString(16) +
+                    ' path=' + JSON.stringify(c.modulePath)
+                );
+            }
+        }
     }
 
-    mainDramHost = matched[0].host;
-    mainDramOffset = matched[0].dramOff;
+    if (narrowed.length === 1) {
+        mainDramHost = narrowed[0].host;
+        mainDramOffset = narrowed[0].dramOff;
+        pendingMainCandidates = [];
+        return { host: mainDramHost, dramOffset: mainDramOffset };
+    }
 
-    return { host: mainDramHost, dramOffset: mainDramOffset };
+    // Multiple non-system candidates (e.g. main + subsdk0) matched low offsets:
+    // defer exact selection to resolveMainGuestBaseFromL1() once TTBR0_EL1 is known.
+    pendingMainCandidates = narrowed;
+    return { host: null, dramOffset: null };
 }
 
 /**
@@ -375,27 +502,7 @@ function findMainNsoDram(sampleOffsets) {
  * @returns {boolean}
  */
 function isModulePathPage(pageHost) {
-    try {
-        if (pageHost.readU32() !== 0) {
-            return false;
-        }
-        const len = pageHost.add(4).readU32();
-        if (len < 4 || len > 0x200) {
-            return false;
-        }
-        for (let i = 0; i < len; i++) {
-            const c = pageHost.add(8 + i).readU8();
-            if (c < 0x20 || c > 0x7e) {
-                return false;
-            }
-        }
-        if (8 + len < 0x1000 && pageHost.add(8 + len).readU8() !== 0) {
-            return false;
-        }
-        return true;
-    } catch (_) {
-        return false;
-    }
+    return readModulePathAtPage(pageHost) !== null;
 }
 
 /**
@@ -804,19 +911,43 @@ function ensureTrampolineArena(mainHost, targetRels) {
 
 /**
  * Walk `ttbr0Host` (L1 -> L2 -> L3) to resolve `mainGuestBase` from `mainDramOffset` if not yet known.
+ * When `mainDramOffset` was deferred due to multiple matching NSO candidates (`pendingMainCandidates`),
+ * resolves every candidate's guest VA in one pass and selects `main` deterministically by lowest
+ * guest VA (Switch `nn::ldr` ABI loads `main` immediately after `rtld`, before `subsdk*` and `sdk`).
  */
 function resolveMainGuestBaseFromL1() {
-    if (mainGuestBase !== null || mainDramOffset === null || ttbr0Host === null) {
+    if (mainGuestBase !== null || ttbr0Host === null) {
         return;
     }
-    for (let i1 = 0; i1 < 512; i1++) {
+    const targets = mainDramOffset !== null
+        ? [{ host: mainDramHost, dramOff: mainDramOffset, imgSz: 0, modulePath: null }]
+        : pendingMainCandidates;
+    if (targets.length === 0) {
+        return;
+    }
+
+    const resolved = [];
+    const remaining = new Map();
+    for (const t of targets) {
+        remaining.set(t.dramOff.toString(16), t);
+    }
+
+    const recordHit = (cand, va) => {
+        resolved.push({ ...cand, guestVa: va });
+        remaining.delete(cand.dramOff.toString(16));
+    };
+
+    outer:
+    for (let i1 = 0; i1 < 512 && remaining.size > 0; i1++) {
         const l1e = ttbr0Host.add(i1 * 8).readU64();
         const l1Type = l1e.and(3).toNumber();
         if (l1Type === 1) {
             const blockPa = l1e.and(PA_L1_BLOCK_MASK);
-            if (mainDramOffset.compare(blockPa) >= 0 && mainDramOffset.compare(blockPa.add(0x40000000)) < 0) {
-                mainGuestBase = uint64(i1).shl(30).or(mainDramOffset.sub(blockPa));
-                return;
+            const blockEnd = blockPa.add(0x40000000);
+            for (const cand of Array.from(remaining.values())) {
+                if (cand.dramOff.compare(blockPa) >= 0 && cand.dramOff.compare(blockEnd) < 0) {
+                    recordHit(cand, uint64(i1).shl(30).or(cand.dramOff.sub(blockPa)));
+                }
             }
             continue;
         }
@@ -827,14 +958,16 @@ function resolveMainGuestBaseFromL1() {
         if (l2Host === undefined) {
             continue;
         }
-        for (let i2 = 0; i2 < 512; i2++) {
+        for (let i2 = 0; i2 < 512 && remaining.size > 0; i2++) {
             const l2e = l2Host.add(i2 * 8).readU64();
             const l2Type = l2e.and(3).toNumber();
             if (l2Type === 1) {
                 const blockPa = l2e.and(PA_L2_BLOCK_MASK);
-                if (mainDramOffset.compare(blockPa) >= 0 && mainDramOffset.compare(blockPa.add(0x200000)) < 0) {
-                    mainGuestBase = uint64(i1).shl(30).or(uint64(i2).shl(21)).or(mainDramOffset.sub(blockPa));
-                    return;
+                const blockEnd = blockPa.add(0x200000);
+                for (const cand of Array.from(remaining.values())) {
+                    if (cand.dramOff.compare(blockPa) >= 0 && cand.dramOff.compare(blockEnd) < 0) {
+                        recordHit(cand, uint64(i1).shl(30).or(uint64(i2).shl(21)).or(cand.dramOff.sub(blockPa)));
+                    }
                 }
                 continue;
             }
@@ -847,12 +980,42 @@ function resolveMainGuestBaseFromL1() {
             }
             for (let i3 = 0; i3 < 512; i3++) {
                 const desc = l3Host.add(i3 * 8).readU64();
-                if ((desc.and(3).toNumber() === 3) && desc.and(PA_MASK).equals(mainDramOffset)) {
-                    mainGuestBase = uint64(i1).shl(30).or(uint64(i2).shl(21)).or(uint64(i3).shl(12));
-                    return;
+                if (desc.and(3).toNumber() !== 3) {
+                    continue;
+                }
+                const pagePaKey = desc.and(PA_MASK).toString(16);
+                const cand = remaining.get(pagePaKey);
+                if (cand !== undefined) {
+                    recordHit(cand, uint64(i1).shl(30).or(uint64(i2).shl(21)).or(uint64(i3).shl(12)));
+                    if (remaining.size === 0) {
+                        break outer;
+                    }
                 }
             }
         }
+    }
+
+    if (resolved.length === 0) {
+        return;
+    }
+
+    if (mainDramOffset !== null) {
+        mainGuestBase = resolved[0].guestVa;
+        return;
+    }
+
+    resolved.sort((a, b) => a.guestVa.compare(b.guestVa));
+    const chosen = resolved[0];
+    mainDramHost = chosen.host;
+    mainDramOffset = chosen.dramOff;
+    mainGuestBase = chosen.guestVa;
+    pendingMainCandidates = [];
+    if (resolved.length > 1) {
+        console.warn(
+            'Multiple NSOs matched hook offsets; selected main NSO at guest=0x' +
+            chosen.guestVa.toString(16) + ' (dram=0x' + chosen.dramOff.toString(16) +
+            (chosen.modulePath ? ', path=' + chosen.modulePath : '') + ')'
+        );
     }
 }
 
@@ -1169,6 +1332,9 @@ function getPtHost(tableIpa, refreshState) {
 /**
  * Translate a 64-bit Switch guest virtual address via cached pinned TTBR0_EL1 tables,
  * supporting 4KB L3 pages as well as 2MB (L2) and 1GB (L1) block descriptors.
+ * Note: Translates the starting page into host DRAM; direct host reads via `regs[n].value`
+ * assume guest buffers do not span non-adjacent physical frames across a 4KB boundary
+ * (same single-page pointer trade-off as `libYuzu.js` pagetable mode).
  * @param {number|UInt64|NativePointer} guestAddr
  * @returns {NativePointer}
  */
@@ -1588,8 +1754,11 @@ function installHvSvcHook() {
                     }
                     ttbr0Ipa = regBuf.readU64();
                     refreshIpaToHostFromRoot();
-                    if (mainGuestBase === null) {
-                        throw new Error('Failed to map main NSO DRAM offset 0x' + mainDramOffset.toString(16) + ' in TTBR0_EL1');
+                    if (mainGuestBase === null || mainDramHost === null) {
+                        const targetDesc = mainDramOffset !== null
+                            ? 'DRAM offset 0x' + mainDramOffset.toString(16)
+                            : pendingMainCandidates.length + ' candidate NSO(s)';
+                        throw new Error('Failed to map main NSO (' + targetDesc + ') in TTBR0_EL1');
                     }
                     if (isDebug()) {
                         console.log(
@@ -1610,6 +1779,24 @@ function installHvSvcHook() {
                         return 1;
                     }
                     return 0;
+                }
+            }
+
+            // Ensure trampoline slots are reserved when mainDramHost was deferred until TTBR0_EL1.
+            if (pendingHookEntries.length > 0) {
+                const distinctRels = Array.from(new Set(
+                    pendingHookEntries
+                        .map(([r]) => r)
+                        .filter((r) => !patchedHooks.has(mainGuestBase.add(r).toString(10)))
+                ));
+                if (distinctRels.length > 0) {
+                    try {
+                        ensureTrampolineArena(mainDramHost, distinctRels);
+                    } catch (e) {
+                        console.error('Failed to reserve trampoline arena:', e);
+                        pendingHookEntries = [];
+                        return 1;
+                    }
                 }
             }
 
@@ -1873,7 +2060,10 @@ function setHook(object, dfVer) {
     }
 
     findGuestMemoryBlock();
-    const { host } = findMainNsoDram(relativeOffsets);
+    const combinedOffsets = mainGuestBase === null && pendingHookEntries.length > 0
+        ? Array.from(new Set([...pendingHookEntries.map(([r]) => r), ...relativeOffsets]))
+        : relativeOffsets;
+    const { host } = findMainNsoDram(combinedOffsets);
 
     if (mainGuestBase !== null) {
         const unpatchedRels = Array.from(new Set(
@@ -1884,11 +2074,13 @@ function setHook(object, dfVer) {
             tryInstallGuestHook(rel, op);
         }
     } else {
-        const distinctRels = Array.from(new Set([
-            ...pendingHookEntries.map(([r]) => r),
-            ...relativeOffsets,
-        ]));
-        ensureTrampolineArena(host, distinctRels);
+        if (host !== null) {
+            const distinctRels = Array.from(new Set([
+                ...pendingHookEntries.map(([r]) => r),
+                ...relativeOffsets,
+            ]));
+            ensureTrampolineArena(host, distinctRels);
+        }
         pendingHookEntries.push(...entries);
         installHvSvcHook();
         if (ttbr0DiscoveryAttempts >= MAX_TTBR0_DISCOVERY_ATTEMPTS) {

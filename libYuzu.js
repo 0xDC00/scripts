@@ -26,7 +26,7 @@ if (null !== (Process.platform === 'linux' ? Module.findExportByName(null, 'DotN
         null === Process.findModuleByName('libclrjit.dylib') &&
         null === __e.findExportByName('getJit')
     ) {
-        throw new Error('Ryujinx on macOS arm64 requires Hypervisor enabled (single-file build without libclrjit.dylib cannot use JIT hook).');
+        throw new Error('Ryujinx on macOS arm64 requires Hypervisor enabled with a game booted (single-file build without libclrjit.dylib cannot use JIT hook).');
     }
     const ryujinx = require('./libRyujinx.js');
     const ryujinx_setHook = ryujinx.setHook;
