@@ -28,7 +28,9 @@ const talkWindow = source => ({
             !ctx.endsWith(".WBP_Chat_C.WidgetTree.WBP_ChatWindow_C") &&
             !ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkEvent_Caption_OP_C") &&
             !ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkEvent_Caption_telop_C") &&
-            !ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkEvent_Caption_C")
+            !ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkEvent_Caption_C") &&
+            !ctx.endsWith(".WBP_Btl_UnitUILayout_C:DelaySetEntyVM") &&
+            !ctx.endsWith(".WBP_Btl_UnitUILayout_C:SetCPP_VM_Battle")
         ) {
             if (LOG_UI) {
                 logUI(source, ctx, thiz.add(0x588));
@@ -98,11 +100,7 @@ function hookNativeLogger(thiz) {
     Interceptor.attach(setter, {
         onEnter(args) {
             const ctx = UE.getObjectFullName(args[0]);
-            if (!ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Text_Title") &&
-                !ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Text_Description") &&
-                !ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Page")) {
-                logUI("TextBlock:SetText native", ctx, args[1]);
-            }
+            logUI("TextBlock:SetText native", ctx, args[1]);
         }
     });
 }
