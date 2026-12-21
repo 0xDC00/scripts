@@ -78,7 +78,8 @@ const PA_MASK = uint64('0x0000fffffffff000');
 const PA_L1_BLOCK_MASK = uint64('0x0000ffffc0000000');
 const PA_L2_BLOCK_MASK = uint64('0x0000ffffffe00000');
 
-const MAX_HOOKS = 64;
+const MAX_HOOKS = 128;
+const TEXT_TAIL_GUARD_BYTES = 16;
 // Native HookEntry struct layout (16 bytes):
 //   +0x00: uint64 host_addr
 //   +0x08: uint32 orig_insn
@@ -112,6 +113,7 @@ let cachedRootPt = null;
 let pendingHookEntries = [];
 let trampSlots = [];
 let cachedPadBounds = null;
+let cachedTextTailBounds = null;
 let ttbr0DiscoveryAttempts = 0;
 const MAX_TTBR0_DISCOVERY_ATTEMPTS = 8;
 const reusedTramps = new Map(); // rel -> trampHost already populated with exact [relocInsn, branchBack]
@@ -367,10 +369,235 @@ function findMainNsoDram(sampleOffsets) {
 }
 
 /**
- * Reserve or reuse 8-byte executable trampoline slots inside verified unused header/alignment
- * padding immediately following `MOD0` (`modOff + 0x1c`, skipping an optional `LNY0`/`LNY1` record)
- * before the first `.text` instruction. Reusing an existing matching trampoline lets detach +
- * re-attach work in the same session without clearing active trampolines or touching literal pools.
+ * Check whether a 4KB-aligned host page begins with a Switch NSO `.rodata` `ModulePath` header
+ * (`{ u32 zero; u32 len; char ascii[len]; }`).
+ * @param {NativePointer} pageHost Host pointer to a 4KB-aligned page inside an NSO
+ * @returns {boolean}
+ */
+function isModulePathPage(pageHost) {
+    try {
+        if (pageHost.readU32() !== 0) {
+            return false;
+        }
+        const len = pageHost.add(4).readU32();
+        if (len < 4 || len > 0x200) {
+            return false;
+        }
+        for (let i = 0; i < len; i++) {
+            const c = pageHost.add(8 + i).readU8();
+            if (c < 0x20 || c > 0x7e) {
+                return false;
+            }
+        }
+        if (8 + len < 0x1000 && pageHost.add(8 + len).readU8() !== 0) {
+            return false;
+        }
+        return true;
+    } catch (_) {
+        return false;
+    }
+}
+
+/**
+ * Parse `.dynamic` (`Elf64_Dyn`) entries referenced by `MOD0` to extract `.plt` size
+ * (`DT_PLTRELSZ`) and a conservative `.rodata` upper bound (`roStartMin`).
+ * @param {NativePointer} mainHost Host pointer to the start of the `main` NSO
+ * @param {number} modOff Byte offset of `MOD0` from `mainHost`
+ * @param {number} dynOff Signed `MOD0.dynamic_offset`
+ * @param {number} ehStart Signed `MOD0.eh_frame_hdr_start`
+ * @returns {{ pltSize: number, roStartMin: number }}
+ */
+function parseDynamicInfo(mainHost, modOff, dynOff, ehStart) {
+    const roCandidates = [];
+    if (ehStart > 0) {
+        roCandidates.push(modOff + ehStart);
+    }
+    if (dynOff > 0) {
+        roCandidates.push(modOff + dynOff);
+    }
+    let pltRelSz = 0;
+
+    if (dynOff > 0) {
+        try {
+            const dyn = mainHost.add(modOff + dynOff);
+            for (let i = 0; i < 128; i++) {
+                const tag = dyn.add(i * 16).readU64().toNumber();
+                const val = dyn.add(i * 16 + 8).readU64().toNumber();
+                if (tag === 0) { // DT_NULL
+                    break;
+                }
+                if (tag === 2) { // DT_PLTRELSZ
+                    pltRelSz = val;
+                } else if ((tag === 4 || tag === 5 || tag === 6 || tag === 7 || tag === 23) && val > 0) {
+                    // DT_HASH, DT_STRTAB, DT_SYMTAB, DT_RELA, DT_JMPREL
+                    roCandidates.push(val);
+                }
+            }
+        } catch (_) {
+            // Fall back to MOD0-only bounds
+        }
+    }
+
+    const pltSize = pltRelSz > 0 ? 32 + Math.floor(pltRelSz / 24) * 16 : 0;
+    const roStartMin = roCandidates.length > 0 ? Math.min(...roCandidates) : 0;
+    return { pltSize, roStartMin };
+}
+
+/**
+ * Parse the DWARF `.eh_frame_hdr` binary-search table (version 1, `DW_EH_PE_datarel | sdata4`)
+ * to obtain the end offset of the final unwindable `.text` function.
+ * @param {NativePointer} mainHost Host pointer to the start of the `main` NSO
+ * @param {number} modOff Byte offset of `MOD0` from `mainHost`
+ * @param {number} ehStart Signed `MOD0.eh_frame_hdr_start`
+ * @param {number} ehEnd Signed `MOD0.eh_frame_hdr_end`
+ * @returns {number} End offset of the last FDE function from `mainHost`, or 0 if unavailable
+ */
+function parseEhFrameLastCodeEnd(mainHost, modOff, ehStart, ehEnd) {
+    if (ehStart <= 0 || ehEnd <= ehStart) {
+        return 0;
+    }
+    try {
+        const ehStartRel = modOff + ehStart;
+        const hdr = mainHost.add(ehStartRel);
+        const ver = hdr.readU8();
+        const tblEnc = hdr.add(3).readU8();
+        const fdeCount = hdr.add(8).readS32();
+        if (ver !== 1 || tblEnc !== 0x3b || fdeCount <= 0 || fdeCount >= 0x1000000) {
+            return 0;
+        }
+        const lastIdx = fdeCount - 1;
+        const lastInitRel = ehStartRel + hdr.add(12 + lastIdx * 8).readS32();
+        const lastFdeRel = ehStartRel + hdr.add(12 + lastIdx * 8 + 4).readS32();
+        if (lastInitRel <= 0 || lastFdeRel <= 0) {
+            return 0;
+        }
+        const pcRange = mainHost.add(lastFdeRel + 12).readU32();
+        const lastFnEnd = lastInitRel + pcRange;
+        if (pcRange === 0 || lastFnEnd <= lastInitRel || lastFnEnd > ehStartRel) {
+            return 0;
+        }
+        return lastFnEnd;
+    } catch (_) {
+        return 0;
+    }
+}
+
+/**
+ * Locate the trailing zero-padded alignment slack on the last executable `.text` page of `main`
+ * (Tier-2 trampoline fallback when page-0 header padding is exhausted).
+ * @param {NativePointer} mainHost Host pointer to the start of the `main` NSO
+ * @param {number} maxTargetRel Highest requested relative hook offset in `.text`
+ * @returns {{ host: NativePointer, lastTextPageOff: number, minSafeOff: number, hasExactCodeEnd: boolean }|null}
+ */
+function findTextTailBounds(mainHost, maxTargetRel) {
+    if (cachedTextTailBounds !== null && cachedTextTailBounds.host.equals(mainHost)) {
+        return cachedTextTailBounds;
+    }
+
+    try {
+        const modOff = mainHost.add(4).readU32();
+        if (modOff < 8 || modOff > 0x100 || (modOff & 3) !== 0) {
+            return null;
+        }
+        const mod = mainHost.add(modOff);
+        if (mod.readU32() !== MOD0_MAGIC) {
+            return null;
+        }
+        const dynOff = mod.add(4).readS32();
+        const bssStart = modOff + mod.add(8).readS32();
+        const ehStart = mod.add(16).readS32();
+        const ehEnd = mod.add(20).readS32();
+
+        const { pltSize, roStartMin } = parseDynamicInfo(mainHost, modOff, dynOff, ehStart);
+        const lastFnEnd = parseEhFrameLastCodeEnd(mainHost, modOff, ehStart, ehEnd);
+        const roMinPage = roStartMin > 0 ? ((roStartMin & ~0xfff) >>> 0) : ((bssStart & ~0xfff) >>> 0);
+
+        let rodataPageOff = 0;
+
+        // 1. Fast exact path: check expected page immediately after lastFnEnd + pltSize
+        if (lastFnEnd > 0) {
+            const expectedRoPage = (((lastFnEnd + pltSize + 0xfff) & ~0xfff) >>> 0);
+            for (let delta = 0; delta <= 0x2000; delta += 0x1000) {
+                const candPage = expectedRoPage + delta;
+                if (candPage >= bssStart) {
+                    break;
+                }
+                if (isModulePathPage(mainHost.add(candPage))) {
+                    rodataPageOff = candPage;
+                    break;
+                }
+            }
+        }
+
+        // 2. Forward scan fallback when .eh_frame_hdr is absent/non-v1
+        if (rodataPageOff === 0 && roMinPage >= 0x2000) {
+            const scanStart = Math.max(0x2000, (((maxTargetRel + 0x1000) & ~0xfff) >>> 0));
+            for (let pOff = scanStart; pOff <= roMinPage; pOff += 0x1000) {
+                if (isModulePathPage(mainHost.add(pOff))) {
+                    rodataPageOff = pOff;
+                    break;
+                }
+            }
+        }
+
+        // 3. Stripped-ModulePath fallback when .eh_frame_hdr is valid and there is no .plt
+        if (rodataPageOff === 0 && lastFnEnd > 0 && pltSize === 0) {
+            const lastPage = (lastFnEnd & ~0xfff) >>> 0;
+            const alignedEnd = ((lastFnEnd + 3) & ~3) >>> 0;
+            let allTailZero = alignedEnd < lastPage + 0x1000;
+            for (let o = alignedEnd; allTailZero && o < lastPage + 0x1000; o += 4) {
+                if (mainHost.add(o).readU32() !== 0) {
+                    allTailZero = false;
+                }
+            }
+            if (allTailZero) {
+                rodataPageOff = lastPage + 0x1000;
+            }
+        }
+
+        if (rodataPageOff < 0x2000 || rodataPageOff > bssStart) {
+            return null;
+        }
+
+        const lastTextPageOff = rodataPageOff - 0x1000;
+        const estCodeEnd = lastFnEnd > 0 ? lastFnEnd + pltSize : 0;
+        const hasExactCodeEnd = estCodeEnd >= lastTextPageOff && estCodeEnd < rodataPageOff;
+        const minSafeOff = hasExactCodeEnd
+            ? (((estCodeEnd + TEXT_TAIL_GUARD_BYTES + 7) & ~7) >>> 0)
+            : lastTextPageOff + TEXT_TAIL_GUARD_BYTES;
+
+        if (minSafeOff + 8 > rodataPageOff) {
+            return null;
+        }
+
+        cachedTextTailBounds = {
+            host: mainHost,
+            lastTextPageOff,
+            minSafeOff,
+            hasExactCodeEnd,
+        };
+        if (isDebug()) {
+            console.log(
+                'AppleHv Tier-2 trampoline arena: lastTextPage=+0x' + lastTextPageOff.toString(16) +
+                ' minSafeOff=+0x' + minSafeOff.toString(16) +
+                ' exactCodeEnd=' + hasExactCodeEnd +
+                ' maxSlots=' + Math.floor((rodataPageOff - minSafeOff) / 8)
+            );
+        }
+        return cachedTextTailBounds;
+    } catch (_) {
+        return null;
+    }
+}
+
+/**
+ * Reserve or reuse 8-byte executable trampoline slots.
+ * Tier 1 scans verified unused header padding in NSO page 0 (`modOff + 0x1c`, skipping an
+ * optional `LNY0`/`LNY1` record) bottom-up. If page 0 does not have enough slots, Tier 2
+ * falls back to trailing `0x00000000` alignment slack at the end of the last `.text` page,
+ * scanning top-down with a 16-byte safety guard gap above the last code word.
+ * Reusing exact matching trampolines lets detach + re-attach work in the same session
+ * without clearing active trampolines or touching literal pools.
  * @param {NativePointer} mainHost Host pointer to the start of the `main` NSO in guest DRAM
  * @param {number[]} targetRels Relative offsets from the `main` NSO base that need trampoline slots
  */
@@ -469,8 +696,8 @@ function ensureTrampolineArena(mainHost, targetRels) {
         return null;
     };
 
-    // Walk contiguous padding/existing-trampoline region from padStart, stopping as soon as
-    // we hit an unrecognized non-zero word (the start of `.text`).
+    // Tier 1: Walk contiguous padding/existing-trampoline region in page 0 from padStart,
+    // stopping as soon as we hit an unrecognized non-zero word (the start of `.text`).
     let off = padStart;
     while (off + 8 <= padLimit) {
         const cand = mainHost.add(off);
@@ -498,10 +725,79 @@ function ensureTrampolineArena(mainHost, targetRels) {
         break;
     }
 
+    if (trampSlots.length >= remainingRels.size) {
+        return;
+    }
+
+    // Tier 2: Fall back to trailing 0x00000000 alignment slack at the end of the last `.text` page,
+    // scanning top-down from +0xff8 to minSafeOff so trampolines stay cleanly separated from code.
+    const maxTargetRel = targetRels.length > 0 ? Math.max(...targetRels) : 0;
+    const tail = findTextTailBounds(mainHost, maxTargetRel);
+    let tier2Info = 'unavailable';
+
+    if (tail !== null) {
+        const { lastTextPageOff, minSafeOff, hasExactCodeEnd } = tail;
+        const pageEndOff = lastTextPageOff + 0x1000;
+        const isBranchIntoText = (branchOff, insn) => {
+            if (((insn & 0xfc000000) >>> 0) !== 0x14000000) {
+                return false;
+            }
+            const raw = insn & 0x03ffffff;
+            const simm26 = (raw & 0x02000000) ? (raw - 0x04000000) : raw;
+            const targetOff = branchOff + simm26 * 4;
+            return targetOff >= 0x30 && targetOff < pageEndOff;
+        };
+
+        const tier2ZeroSlots = [];
+        const guardSlots = hasExactCodeEnd ? 0 : Math.ceil(TEXT_TAIL_GUARD_BYTES / 8);
+        let tOff = pageEndOff - 8;
+        while (tOff >= minSafeOff) {
+            const needed = Math.max(0, remainingRels.size - trampSlots.length);
+            if (remainingRels.size === 0 || (tier2ZeroSlots.length >= needed + guardSlots && tier2ZeroSlots.length > 0)) {
+                break;
+            }
+            const cand = mainHost.add(tOff);
+            if (occupiedTramps.has(cand.toString())) {
+                tOff -= 8;
+                continue;
+            }
+            const w0Cand = cand.readU32();
+            const w1Cand = cand.add(4).readU32();
+            if (w0Cand === 0 && w1Cand === 0) {
+                if (!isSlotReserved(cand)) {
+                    tier2ZeroSlots.push(cand);
+                }
+                tOff -= 8;
+                continue;
+            }
+            const matchedRel = matchAt(tOff, cand);
+            if (matchedRel !== null) {
+                reusedTramps.set(matchedRel, cand);
+                occupiedTramps.add(cand.toString());
+                remainingRels.delete(matchedRel);
+                tOff -= 8;
+                continue;
+            }
+            if (hasExactCodeEnd || (tier2ZeroSlots.length === 0 && isBranchIntoText(tOff + 4, w1Cand))) {
+                // Skip trampoline left behind by a prior session/script
+                tOff -= 8;
+                continue;
+            }
+            break;
+        }
+
+        const usableCount = Math.max(0, tier2ZeroSlots.length - guardSlots);
+        for (let i = 0; i < usableCount && trampSlots.length < remainingRels.size; i++) {
+            trampSlots.push(tier2ZeroSlots[i]);
+        }
+        tier2Info = '[0x' + minSafeOff.toString(16) + ', 0x' + pageEndOff.toString(16) + '), usable=' + usableCount;
+    }
+
     if (trampSlots.length < remainingRels.size) {
         throw new Error(
-            'Failed to reserve ' + remainingRels.size + ' 8-byte trampoline slot(s) in NSO page-0 padding [0x' +
-            padStart.toString(16) + ', 0x' + off.toString(16) + ')'
+            'Failed to reserve ' + remainingRels.size + ' 8-byte trampoline slot(s) ' +
+            '(page-0 [0x' + padStart.toString(16) + ', 0x' + off.toString(16) + '), ' +
+            'tier-2 ' + tier2Info + ')'
         );
     }
 }
@@ -1118,7 +1414,7 @@ function relocateTrampolineInsn(insn, guestVa, trampGuestVa) {
 
 /**
  * Patch a single guest instruction at `mainGuestBase + rel` with `SVC #0x4147`, installing
- * its relocated instruction and return branch into a reserved page-0 trampoline slot.
+ * its relocated instruction and return branch into a reserved trampoline slot (page 0 or `.text` tail).
  * @param {number} rel 4-byte-aligned offset from the `main` NSO base
  * @param {Function} op Hook callback invoked with `(regs)` when the guest executes this address
  */
@@ -1159,12 +1455,30 @@ function installGuestHook(rel, op) {
         if (trampSlots.length === 0) {
             throw new Error('Out of trampoline space');
         }
-        trampHost = trampSlots[0];
-        trampRel = uint64(trampHost.sub(mainDramHost).toString());
-        trampGuestVa = mainGuestBase.add(trampRel);
-        relocatedInsn = relocateTrampolineInsn(origInsn, guestVa, trampGuestVa);
-        branchBack = encodeBranch(trampGuestVa.add(4), guestVa.add(4));
-        trampSlots.shift();
+        let chosenIdx = -1;
+        let lastErr = null;
+        for (let i = 0; i < trampSlots.length; i++) {
+            const candHost = trampSlots[i];
+            const candRel = uint64(candHost.sub(mainDramHost).toString());
+            const candGuestVa = mainGuestBase.add(candRel);
+            try {
+                const candInsn = relocateTrampolineInsn(origInsn, guestVa, candGuestVa);
+                const candBranch = encodeBranch(candGuestVa.add(4), guestVa.add(4));
+                chosenIdx = i;
+                trampHost = candHost;
+                trampRel = candRel;
+                trampGuestVa = candGuestVa;
+                relocatedInsn = candInsn;
+                branchBack = candBranch;
+                break;
+            } catch (e) {
+                lastErr = e;
+            }
+        }
+        if (chosenIdx === -1) {
+            throw lastErr ?? new Error('Out of reachable trampoline space');
+        }
+        trampSlots.splice(chosenIdx, 1);
     }
 
     if (trampHost.readU32() !== relocatedInsn || trampHost.add(4).readU32() !== branchBack) {
