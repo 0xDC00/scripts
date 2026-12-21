@@ -67,8 +67,13 @@ UE.setHook("/Script/UMG.RichTextBlock:SetText", {
         this.thiz = args[0];
     },
     onLeave() {
-        if (!UE.getObjectFullName(this.thiz).endsWith(tutorialContext + "Text_Description")) return;
-        const body = this.thiz.add(0x188).readFTextStringUE5()
+        const ctx = UE.getObjectFullName(this.thiz);
+        const field = this.thiz.add(0x188);
+        if (!ctx.endsWith(tutorialContext + "Text_Description")) {
+            if (LOG_UI) logUI(ctx, field);
+            return;
+        }
+        const body = field.readFTextStringUE5()
             .replace(/<IA tag="([^"]+)"\s*\/>/g, (_, tag) => "[" + (tutorialKeys[tag] || tag) + "]")
             .replace(/\r\n?/g, "\n").trim();
         if (body) sendTutorial(body);
@@ -82,13 +87,12 @@ function hookNativeLogger(thiz) {
     Interceptor.attach(setter, {
         onEnter(args) {
             const ctx = UE.getObjectFullName(args[0]);
-            if (!ctx.endsWith(titleContext)) logUI(ctx, args[1]);
+            if (!ctx.endsWith(titleContext) && !ctx.includes(tutorialContext)) logUI(ctx, args[1]);
         }
     });
 }
 
 function logUI(ctx, field) {
-    if (ctx.includes(tutorialContext)) return;
     const text = field.readFTextStringUE5();
     if (!text) return;
     console.warn("ctx:" + JSON.stringify(ctx));
