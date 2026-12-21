@@ -37,22 +37,26 @@ const talkWindow = {
 UE.setHook("/Script/mucha.CPP_WBP_TalkWindow:HandleOpenAnimationFinished", talkWindow);
 UE.setHook("/Script/mucha.CPP_WBP_TalkWindow:Reflect", talkWindow);
 
-if (LOG_UI) {
-    const setters = new Set();
-    UE.setHook("/Script/UMG.TextBlock:SetText", {
-        onEnter(args) {
-            // The VM wrapper dispatches to the same virtual setter used by native menus.
-            const setter = args[0].readPointer().add(0x358).readPointer();
-            if (setters.has(setter.toString())) return;
-            setters.add(setter.toString());
-            Interceptor.attach(setter, {
-                onEnter(args) {
-                    logUI(UE.getObjectFullName(args[0]), args[1]);
+const setters = new Set();
+UE.setHook("/Script/UMG.TextBlock:SetText", {
+    onEnter(args) {
+        // The VM wrapper dispatches to the same virtual setter used by native menus.
+        const setter = args[0].readPointer().add(0x358).readPointer();
+        if (setters.has(setter.toString())) return;
+        setters.add(setter.toString());
+        Interceptor.attach(setter, {
+            onEnter(args) {
+                const ctx = UE.getObjectFullName(args[0]);
+                if (ctx === "/Engine/Transient.GameEngine.CPP_MuchaGameInstance.WBP_OverAllLayout_C.WidgetTree.WBP_TitleLayout_C.WidgetTree.CommonTextBlock") {
+                    const text = readUI(args[1]).replace(/\r\n?/g, "\n").trim();
+                    if (text) sendPage(text);
+                } else if (LOG_UI) {
+                    logUI(ctx, args[1]);
                 }
-            });
-        }
-    });
-}
+            }
+        });
+    }
+});
 
 function logUI(ctx, field) {
     const text = readUI(field);
