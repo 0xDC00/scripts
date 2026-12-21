@@ -93,6 +93,9 @@ let ttbr0Host = null;
 let ttbr0RangeSize = 0;
 let pendingHookEntries = [];
 let trampSlots = [];
+let cachedPadBounds = null;
+let ttbr0DiscoveryAttempts = 0;
+const MAX_TTBR0_DISCOVERY_ATTEMPTS = 8;
 const reusedTramps = new Map(); // rel -> trampHost already populated with exact [relocInsn, branchBack]
 let svcCModule = null;
 let jsAgentCallback = null;
@@ -335,20 +338,26 @@ function findMainNsoDram(sampleOffsets) {
  * @param {number[]} targetRels
  */
 function ensureTrampolineArena(mainHost, targetRels) {
-    const w0 = mainHost.readU32();
-    const modOff = mainHost.add(4).readU32();
-    const isForwardB = ((w0 & 0xfe000000) >>> 0) === 0x14000000;
-    const isEmptyOrNopW0 = w0 === 0 || w0 === 0xd503201f;
-    const hasMod0 = modOff >= 8 && modOff <= 0x100 && mainHost.add(modOff).readU32() === 0x30444f4d;
-    if ((!isForwardB && !isEmptyOrNopW0) || !hasMod0) {
-        throw new Error(
-            'Cannot verify unused NSO header padding in page 0 (w0=0x' +
-            w0.toString(16) + ', modOff=0x' + modOff.toString(16) + ')'
-        );
+    if (cachedPadBounds === null || !cachedPadBounds.host.equals(mainHost)) {
+        const w0 = mainHost.readU32();
+        const modOff = mainHost.add(4).readU32();
+        const isForwardB = ((w0 & 0xfe000000) >>> 0) === 0x14000000;
+        const isEmptyOrNopW0 = w0 === 0 || w0 === 0xd503201f;
+        const hasMod0 = modOff >= 8 && modOff <= 0x100 && mainHost.add(modOff).readU32() === 0x30444f4d;
+        if ((!isForwardB && !isEmptyOrNopW0) || !hasMod0) {
+            throw new Error(
+                'Cannot verify unused NSO header padding in page 0 (w0=0x' +
+                w0.toString(16) + ', modOff=0x' + modOff.toString(16) + ')'
+            );
+        }
+        cachedPadBounds = {
+            host: mainHost,
+            padStart: modOff + 0x1c,
+            padLimit: isForwardB ? Math.min(0x1000, (w0 & 0x03ffffff) * 4) : 0x1000,
+        };
     }
 
-    const padStart = modOff + 0x1c;
-    const padLimit = isForwardB ? Math.min(0x1000, (w0 & 0x03ffffff) * 4) : 0x1000;
+    const { padStart, padLimit } = cachedPadBounds;
     const dummyBase = uint64('0x100000000');
 
     // Precompute expected [relocInsn, branchBack] pairs for each target offset (ASLR-independent).
@@ -1137,31 +1146,50 @@ function installHvSvcHook() {
 
     const onTtbr0InitCb = new NativeCallback(
         (vcpuVal) => {
-            try {
-                const vcpu = uint64(vcpuVal.toString());
-                hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_TTBR0_EL1, regBuf);
-                ttbr0Ipa = regBuf.readU64();
-                refreshIpaToHostFromRoot();
-                if (mainGuestBase === null) {
-                    throw new Error('Failed to map main NSO DRAM offset 0x' + mainDramOffset.toString(16) + ' in TTBR0_EL1');
+            if (mainGuestBase === null) {
+                try {
+                    const vcpu = uint64(vcpuVal.toString());
+                    hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_TTBR0_EL1, regBuf);
+                    ttbr0Ipa = regBuf.readU64();
+                    refreshIpaToHostFromRoot();
+                    if (mainGuestBase === null) {
+                        throw new Error('Failed to map main NSO DRAM offset 0x' + mainDramOffset.toString(16) + ' in TTBR0_EL1');
+                    }
+                    console.log(
+                        'TTBR0_EL1 resolved: ipa=0x' + ttbr0Ipa.toString(16) +
+                        ' host=' + ttbr0Host +
+                        ' pages=' + ipaToHost.size +
+                        ' mainGuestBase=0x' + mainGuestBase.toString(16)
+                    );
+                } catch (e) {
+                    ttbr0DiscoveryAttempts += 1;
+                    console.error(
+                        `TTBR0_EL1 discovery error (attempt ${ttbr0DiscoveryAttempts}/${MAX_TTBR0_DISCOVERY_ATTEMPTS}):`,
+                        e
+                    );
+                    if (ttbr0DiscoveryAttempts >= MAX_TTBR0_DISCOVERY_ATTEMPTS) {
+                        pendingHookEntries = [];
+                        return 1;
+                    }
+                    return 0;
                 }
-                console.log(
-                    'TTBR0_EL1 resolved: ipa=0x' + ttbr0Ipa.toString(16) +
-                    ' host=' + ttbr0Host +
-                    ' pages=' + ipaToHost.size +
-                    ' mainGuestBase=0x' + mainGuestBase.toString(16)
-                );
-                while (pendingHookEntries.length > 0) {
-                    const [rel, op] = pendingHookEntries[0];
-                    operations[mainGuestBase.add(rel).toString(10)] = op;
-                    installGuestHook(rel, op);
-                    pendingHookEntries.shift();
-                }
-                return 1;
-            } catch (e) {
-                console.error('TTBR0_EL1 init error:', e);
-                return 0;
             }
+
+            // Once address space is resolved, return 1 even if an individual hook fails
+            // permanently (e.g., unsupported BL) so discovery is never retried in a loop.
+            while (pendingHookEntries.length > 0) {
+                const [rel, op] = pendingHookEntries.shift();
+                const vaKey = mainGuestBase.add(rel).toString(10);
+                try {
+                    operations[vaKey] = op;
+                    installGuestHook(rel, op);
+                } catch (e) {
+                    delete operations[vaKey];
+                    reusedTramps.delete(rel);
+                    console.error('Failed to install guest hook at rel=0x' + rel.toString(16) + ':', e);
+                }
+            }
+            return 1;
         },
         'int',
         ['uint64']
