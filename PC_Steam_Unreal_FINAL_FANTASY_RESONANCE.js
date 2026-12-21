@@ -69,13 +69,17 @@ UE.setHook("/Script/UMG.RichTextBlock:SetText", {
     onLeave() {
         const ctx = UE.getObjectFullName(this.thiz);
         const field = this.thiz.add(0x188);
-        if (!ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Text_Description")) {
+        const isSkill = ctx.endsWith(".WBP_BattleLayout_C.WidgetTree.WBP_Btl_SkillMsg.WidgetTree.Text") ||
+            ctx.endsWith(".WBP_Tooltip.WidgetTree.WBP_Tooltip_Skill_C.WidgetTree.Text_Description");
+        if (!isSkill && !ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Text_Description")) {
             if (LOG_UI) logUI("RichTextBlock:SetText", ctx, field);
             return;
         }
         const body = field.readFTextStringUE5()
             .replace(/<IA\s+tag="[^"]+"\s*\/>/g, "▢");
-        if (body) genericHandler(body);
+        if (!body) return;
+        if (isSkill) scrollHandler(body);
+        else genericHandler(body);
     }
 });
 
