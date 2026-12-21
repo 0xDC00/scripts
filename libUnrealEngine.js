@@ -324,14 +324,9 @@ function readFTextString(address) {
         // UE5 indirect text repeats the history and owner pointers.
         const history = data.add(0x18).readPointer();
         const owner = data.add(0x20).readPointer();
-        let indirect = false;
-        if (!history.isNull() && !owner.isNull()) {
-            try {
-                indirect = history.readPointer().equals(history) &&
-                    history.add(POINTER_SIZE).readPointer().equals(owner);
-            } catch {}
-        }
-        if (indirect) {
+        if (!history.isNull() && !owner.isNull() &&
+            history.readPointer().equals(history) &&
+            history.add(POINTER_SIZE).readPointer().equals(owner)) {
             const display = history.add(0x20).readPointer();
             return display.isNull() ? '' : readDisplayString(display.add(0x10));
         }
