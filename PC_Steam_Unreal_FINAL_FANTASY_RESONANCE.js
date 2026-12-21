@@ -18,28 +18,49 @@ const genericHandler = trans.send(text => text, "200+");
 const chapterHandler = trans.send(text => text, "200+ +");
 const scrollHandler = trans.send(text => text, 200);
 
-// Center captions can change pages without calling Reflect.
-let caption;
+let captionWindow;
 
-function readCaption() {
-    const text = caption.window.add(0x588).readFTextStringUE5();
-    if (text !== caption.text) {
-        caption.text = text;
-        genericHandler(text);
+// The VM wrapper tail-calls native Reflect, which also runs for preloaded pages.
+function findNativeReflect() {
+    let address = UE.findFunction("/Script/mucha.CPP_WBP_TalkWindow:Reflect");
+    for (let i = 0; address && i < 15; i++) {
+        const instruction = Instruction.parse(address);
+        if (instruction.mnemonic === "jmp") {
+            return instruction.operands[0].type === "imm" ? ptr(instruction.opStr) : null;
+        }
+        if (instruction.mnemonic === "ret") {
+            break;
+        }
+        address = instruction.next;
     }
+    return null;
+}
+
+const nativeReflect = findNativeReflect();
+if (nativeReflect) {
+    Interceptor.attach(nativeReflect, {
+        onEnter(args) {
+            this.thiz = args[0];
+        },
+        onLeave() {
+            if (captionWindow && this.thiz.equals(captionWindow)) {
+                genericHandler(this.thiz.add(0x588).readFTextStringUE5());
+            }
+        }
+    });
+} else {
+    console.error("Could not resolve native TalkWindow:Reflect");
 }
 
 UE.setHook("/Script/mucha.CPP_WBP_TalkWindow:HandleCloseAnimationFinished", {
     onEnter(args) {
-        if (caption && args[0].equals(caption.window)) {
-            clearInterval(caption.timer);
-            readCaption();
-            caption = null;
+        if (captionWindow && args[0].equals(captionWindow)) {
+            captionWindow = null;
         }
     }
 });
 
-const talkWindow = source => ({
+const talkWindow = method => ({
     onEnter(args) {
         this.thiz = args[0];
     },
@@ -47,16 +68,11 @@ const talkWindow = source => ({
         const thiz = this.thiz;
         const ctx = UE.getObjectFullName(thiz);
         if (ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkEvent_Caption_telop_C")) {
-            if (!caption || !thiz.equals(caption.window)) {
-                if (caption) {
-                    clearInterval(caption.timer);
-                }
-                caption = { window: thiz, timer: setInterval(readCaption, 80) };
+            if (method !== "HandleOpenAnimationFinished") {
+                return;
             }
-            readCaption();
-            return;
-        }
-        if (!ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkWindow_C") &&
+            captionWindow = thiz;
+        } else if (!ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkWindow_C") &&
             !ctx.endsWith(".WBP_Chat_C.WidgetTree.WBP_ChatWindow_C") &&
             !ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkEvent_Caption_OP_C") &&
             !ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkEvent_Caption_C") &&
@@ -64,7 +80,7 @@ const talkWindow = source => ({
             !ctx.endsWith(".WBP_Btl_UnitUILayout_C:SetCPP_VM_Battle")
         ) {
             if (LOG_UI) {
-                logUI(source, ctx, thiz.add(0x588));
+                logUI("TalkWindow:" + method, ctx, thiz.add(0x588));
             }
             return;
         }
@@ -75,7 +91,7 @@ const talkWindow = source => ({
 
 // Reflect skips the first page.
 for (const method of ["HandleOpenAnimationFinished", "Reflect"]) {
-    UE.setHook("/Script/mucha.CPP_WBP_TalkWindow:" + method, talkWindow("TalkWindow:" + method));
+    UE.setHook("/Script/mucha.CPP_WBP_TalkWindow:" + method, talkWindow(method));
 }
 
 const setters = new Set();
