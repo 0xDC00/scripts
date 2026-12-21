@@ -31,6 +31,14 @@ if (isAppleHvRyujinx) {
     return (module.exports = exports = appleHv);
 }
 if (null !== (Process.platform === 'linux' ? Module.findExportByName(null, 'DotNetRuntimeInfo') : __e.findExportByName('DotNetRuntimeInfo'))) {
+    if (
+        Process.platform === 'darwin' &&
+        arch === 'arm64' &&
+        null === Process.findModuleByName('libclrjit.dylib') &&
+        null === __e.findExportByName('getJit')
+    ) {
+        throw new Error('Ryujinx on macOS arm64 requires Hypervisor enabled (single-file build without libclrjit.dylib cannot use JIT hook).');
+    }
     const ryujinx = require('./libRyujinx.js');
     const ryujinx_setHook = ryujinx.setHook;
     ryujinx.setHook = function(object, dfVer) {
