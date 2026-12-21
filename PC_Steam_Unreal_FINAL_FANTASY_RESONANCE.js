@@ -18,7 +18,14 @@ const genericHandler = trans.send(text => text, "200+");
 const chapterHandler = trans.send(text => text, "200+ +");
 const scrollHandler = trans.send(text => text, 200);
 
-let captionWindow;
+const activeWindows = new Set();
+let speakerWindow;
+let speaker;
+
+function sendDialogue(thiz) {
+    const body = thiz.add(0x588).readFTextStringUE5();
+    genericHandler(speaker && thiz.equals(speakerWindow) ? speaker + "\n" + body : body);
+}
 
 // The VM wrapper tail-calls native Reflect, which also runs for preloaded pages.
 function findNativeReflect() {
@@ -43,8 +50,8 @@ if (nativeReflect) {
             this.thiz = args[0];
         },
         onLeave() {
-            if (captionWindow && this.thiz.equals(captionWindow)) {
-                genericHandler(this.thiz.add(0x588).readFTextStringUE5());
+            if (activeWindows.has(this.thiz.toString())) {
+                sendDialogue(this.thiz);
             }
         }
     });
@@ -54,25 +61,19 @@ if (nativeReflect) {
 
 UE.setHook("/Script/mucha.CPP_WBP_TalkWindow:HandleCloseAnimationFinished", {
     onEnter(args) {
-        if (captionWindow && args[0].equals(captionWindow)) {
-            captionWindow = null;
-        }
+        activeWindows.delete(args[0].toString());
     }
 });
 
-const talkWindow = method => ({
+UE.setHook("/Script/mucha.CPP_WBP_TalkWindow:HandleOpenAnimationFinished", {
     onEnter(args) {
         this.thiz = args[0];
     },
     onLeave() {
         const thiz = this.thiz;
         const ctx = UE.getObjectFullName(thiz);
-        if (ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkEvent_Caption_telop_C")) {
-            if (method !== "HandleOpenAnimationFinished") {
-                return;
-            }
-            captionWindow = thiz;
-        } else if (!ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkWindow_C") &&
+        if (!ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkEvent_Caption_telop_C") &&
+            !ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkWindow_C") &&
             !ctx.endsWith(".WBP_Chat_C.WidgetTree.WBP_ChatWindow_C") &&
             !ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkEvent_Caption_OP_C") &&
             !ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkEvent_Caption_C") &&
@@ -80,19 +81,14 @@ const talkWindow = method => ({
             !ctx.endsWith(".WBP_Btl_UnitUILayout_C:SetCPP_VM_Battle")
         ) {
             if (LOG_UI) {
-                logUI("TalkWindow:" + method, ctx, thiz.add(0x588));
+                logUI("TalkWindow:HandleOpenAnimationFinished", ctx, thiz.add(0x588));
             }
             return;
         }
-        const body = thiz.add(0x588).readFTextStringUE5();
-        genericHandler(body);
+        activeWindows.add(thiz.toString());
+        sendDialogue(thiz);
     }
 });
-
-// Reflect skips the first page.
-for (const method of ["HandleOpenAnimationFinished", "Reflect"]) {
-    UE.setHook("/Script/mucha.CPP_WBP_TalkWindow:" + method, talkWindow(method));
-}
 
 const setters = new Set();
 
@@ -111,8 +107,11 @@ UE.setHook("/Script/UMG.TextBlock:SetText", {
             handler = chapterHandler;
         } else if (ctx.endsWith(".WBP_TitleLayout_C.WidgetTree.CommonTextBlock")) {
             handler = scrollHandler;
-        } else if (ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkWindow_C.WidgetTree.Text_Name") ||
-            ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Text_Title")) {
+        } else if (ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkWindow_C.WidgetTree.Text_Name")) {
+            speakerWindow = this.thiz.add(0x20).readPointer().add(0x20).readPointer();
+            speaker = this.thiz.add(0x188).readFTextStringUE5();
+            return;
+        } else if (ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Text_Title")) {
             handler = genericHandler;
         } else {
             return;
