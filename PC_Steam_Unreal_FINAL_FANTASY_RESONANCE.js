@@ -39,8 +39,7 @@ const talkWindow = source => ({
             return;
         }
         const body = thiz.add(0x588).readFTextStringUE5();
-        const speaker = thiz.add(0x658).readFTextStringUE5();
-        genericHandler(speaker ? speaker + "\n" + body : body);
+        genericHandler(body);
     }
 });
 
@@ -66,7 +65,8 @@ UE.setHook("/Script/UMG.TextBlock:SetText", {
             handler = chapterHandler;
         } else if (ctx.endsWith(".WBP_TitleLayout_C.WidgetTree.CommonTextBlock")) {
             handler = scrollHandler;
-        } else if (ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Text_Title")) {
+        } else if (ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkWindow_C.WidgetTree.Text_Name") ||
+            ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Text_Title")) {
             handler = genericHandler;
         } else {
             return;
