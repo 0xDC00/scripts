@@ -20,7 +20,12 @@ const talkWindow = {
     onLeave() {
         const thiz = this.thiz;
         const ctx = UE.getObjectFullName(thiz);
-        if (!ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkWindow_C")) return;
+        if (!ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkWindow_C")) {
+            // Uncomment to find other talk window contexts.
+            // console.warn("ctx:" + JSON.stringify(ctx));
+            // console.warn("ctxStr:" + JSON.stringify(thiz.add(OFFSET_BODY).readFTextStringUE5()) + "\n");
+            return;
+        }
         const body = thiz.add(OFFSET_BODY).readFTextStringUE5().replace(/\r\n?/g, "\n").trim();
         if (!body) return;
         const speaker = thiz.add(OFFSET_SPEAKER).readFTextStringUE5().trim();
