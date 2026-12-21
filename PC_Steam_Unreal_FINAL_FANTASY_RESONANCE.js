@@ -51,12 +51,17 @@ const setters = new Set();
 UE.setHook("/Script/UMG.TextBlock:SetText", {
     onEnter(args) {
         this.thiz = args[0];
-        hookNativeTextBlock(this.thiz);
+        if (LOG_UI) {
+            hookNativeLogger(this.thiz);
+        }
     },
     onLeave() {
         const ctx = UE.getObjectFullName(this.thiz);
         const isDifficulty = ctx.endsWith(".WBP_TitleLayout_C.WidgetTree.CommonTextBlock");
-        if (!isDifficulty && !ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Text_Title")) {
+        if (!isDifficulty &&
+            !ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Text_Title") &&
+            !ctx.endsWith(".WBP_ChapterBegin_C.WidgetTree.WBP_ChapterTitle.WidgetTree.Text_ChapterNo") &&
+            !ctx.endsWith(".WBP_ChapterBegin_C.WidgetTree.WBP_ChapterTitle.WidgetTree.Text_ChapterName")) {
             return;
         }
         const text = this.thiz.add(0x188).readFTextStringUE5();
@@ -84,7 +89,7 @@ UE.setHook("/Script/UMG.RichTextBlock:SetText", {
     }
 });
 
-function hookNativeTextBlock(thiz) {
+function hookNativeLogger(thiz) {
     const setter = thiz.readPointer().add(0x358).readPointer();
     if (setters.has(setter.toString())) {
         return;
@@ -93,11 +98,7 @@ function hookNativeTextBlock(thiz) {
     Interceptor.attach(setter, {
         onEnter(args) {
             const ctx = UE.getObjectFullName(args[0]);
-            if (ctx.endsWith(".WBP_ChapterBegin_C.WidgetTree.WBP_ChapterTitle.WidgetTree.Text_ChapterNo") ||
-                ctx.endsWith(".WBP_ChapterBegin_C.WidgetTree.WBP_ChapterTitle.WidgetTree.Text_ChapterName")) {
-                genericHandler(args[1].readFTextStringUE5());
-            } else if (LOG_UI &&
-                !ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Text_Title") &&
+            if (!ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Text_Title") &&
                 !ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Text_Description") &&
                 !ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Page")) {
                 logUI("TextBlock:SetText native", ctx, args[1]);
