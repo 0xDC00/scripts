@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         FINAL FANTASY RESONANCE
-// @version      1.0
+// @version      1.0.2.0
 // @author       Mansive
 // @description  Steam
 // * Unreal Engine 5
@@ -9,8 +9,6 @@
 const UE = require("./libUnrealEngine.js");
 
 const LOG_UI = false; // Enable to discover widget contexts.
-const OFFSET_BODY = 0x588;
-const OFFSET_SPEAKER = 0x658;
 
 trans.replace(text => text
     .replace(/<text\s+color="[^"]+">([\s\S]*?)<\/>/g, "$1")
@@ -30,14 +28,15 @@ const talkWindow = source => ({
             !ctx.endsWith(".WBP_Chat_C.WidgetTree.WBP_ChatWindow_C") &&
             !ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkEvent_Caption_OP_C") &&
             !ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkEvent_Caption_telop_C") &&
-            !ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkEvent_Caption_C")) {
+            !ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkEvent_Caption_C")
+        ) {
             if (LOG_UI) {
-                logUI(source, ctx, thiz.add(OFFSET_BODY));
+                logUI(source, ctx, thiz.add(0x588));
             }
             return;
         }
-        const body = thiz.add(OFFSET_BODY).readFTextStringUE5();
-        const speaker = thiz.add(OFFSET_SPEAKER).readFTextStringUE5();
+        const body = thiz.add(0x588).readFTextStringUE5();
+        const speaker = thiz.add(0x658).readFTextStringUE5();
         genericHandler(speaker ? speaker + "\n" + body : body);
     }
 });
@@ -63,11 +62,7 @@ UE.setHook("/Script/UMG.TextBlock:SetText", {
             return;
         }
         const text = this.thiz.add(0x188).readFTextStringUE5();
-        if (isDifficulty) {
-            scrollHandler(text);
-        } else {
-            genericHandler(text);
-        }
+        isDifficulty ? scrollHandler(text) : genericHandler(text);
     }
 });
 
@@ -86,13 +81,8 @@ UE.setHook("/Script/UMG.RichTextBlock:SetText", {
             }
             return;
         }
-        const body = field.readFTextStringUE5()
-            .replace(/<IA\s+tag="[^"]+"\s*\/>/g, "▢");
-        if (isSkill) {
-            scrollHandler(body);
-        } else {
-            genericHandler(body);
-        }
+        const body = field.readFTextStringUE5().replace(/<IA\s+tag="[^"]+"\s*\/>/g, "▢");
+        isSkill ? scrollHandler(body) : genericHandler(body);
     }
 });
 
@@ -105,8 +95,7 @@ function hookNativeLogger(thiz) {
     Interceptor.attach(setter, {
         onEnter(args) {
             const ctx = UE.getObjectFullName(args[0]);
-            if (!ctx.endsWith(".WBP_TitleLayout_C.WidgetTree.CommonTextBlock") &&
-                !ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Text_Title") &&
+            if (!ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Text_Title") &&
                 !ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Text_Description") &&
                 !ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Page")) {
                 logUI("TextBlock:SetText native", ctx, args[1]);
