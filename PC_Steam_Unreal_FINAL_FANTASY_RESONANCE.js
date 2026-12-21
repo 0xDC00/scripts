@@ -39,6 +39,9 @@ UE.setHook("/Script/mucha.CPP_WBP_TalkWindow:Reflect", talkWindow);
 
 const sendTitle = trans.send(text => text, 200);
 const titleContext = ".WBP_TitleLayout_C.WidgetTree.CommonTextBlock";
+const tutorialContext = ".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.";
+const sendTutorial = trans.send(text => text, "200+");
+const tutorialKeys = { Unit_Move: "WASD", Unit_Dash: "L Shift" };
 const setters = new Set();
 
 UE.setHook("/Script/UMG.TextBlock:SetText", {
@@ -47,9 +50,28 @@ UE.setHook("/Script/UMG.TextBlock:SetText", {
         if (LOG_UI) hookNativeLogger(this.thiz);
     },
     onLeave() {
-        if (!UE.getObjectFullName(this.thiz).endsWith(titleContext)) return;
+        const ctx = UE.getObjectFullName(this.thiz);
+        if (ctx.endsWith(tutorialContext + "Text_Title")) {
+            const title = this.thiz.add(0x188).readFTextStringUE5().trim();
+            if (title) sendTutorial(title);
+            return;
+        }
+        if (!ctx.endsWith(titleContext)) return;
         const text = this.thiz.add(0x188).readFTextStringUE5().replace(/\r\n?/g, "\n").trim();
         if (text) sendTitle(text);
+    }
+});
+
+UE.setHook("/Script/UMG.RichTextBlock:SetText", {
+    onEnter(args) {
+        this.thiz = args[0];
+    },
+    onLeave() {
+        if (!UE.getObjectFullName(this.thiz).endsWith(tutorialContext + "Text_Description")) return;
+        const body = this.thiz.add(0x188).readFTextStringUE5()
+            .replace(/<IA tag="([^"]+)"\s*\/>/g, (_, tag) => "[" + (tutorialKeys[tag] || tag) + "]")
+            .replace(/\r\n?/g, "\n").trim();
+        if (body) sendTutorial(body);
     }
 });
 
@@ -66,6 +88,7 @@ function hookNativeLogger(thiz) {
 }
 
 function logUI(ctx, field) {
+    if (ctx.includes(tutorialContext)) return;
     const text = field.readFTextStringUE5();
     if (!text) return;
     console.warn("ctx:" + JSON.stringify(ctx));
