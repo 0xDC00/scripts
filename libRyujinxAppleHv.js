@@ -38,19 +38,20 @@ const hv_vcpu_set_sys_reg = new NativeFunction(
     ['uint64', 'uint32', 'uint64']
 );
 
-const sysIcacheInvalidatePtr = Module.findExportByName('libSystem.B.dylib', 'sys_icache_invalidate');
+const sysMod = Process.getModuleByName('libSystem.B.dylib');
+const sysIcacheInvalidatePtr = sysMod.findExportByName('sys_icache_invalidate');
 const sys_icache_invalidate = sysIcacheInvalidatePtr
     ? new NativeFunction(sysIcacheInvalidatePtr, 'void', ['pointer', 'size_t'])
     : null;
-const osUnfairLockPtr = Module.findExportByName('libSystem.B.dylib', 'os_unfair_lock_lock');
-const osUnfairUnlockPtr = Module.findExportByName('libSystem.B.dylib', 'os_unfair_lock_unlock');
+const osUnfairLockPtr = sysMod.findExportByName('os_unfair_lock_lock');
+const osUnfairUnlockPtr = sysMod.findExportByName('os_unfair_lock_unlock');
 const machTaskSelf = new NativeFunction(
-    Module.findExportByName('libSystem.B.dylib', 'mach_task_self'),
+    sysMod.getExportByName('mach_task_self'),
     'uint32',
     []
 );
 const machVmRegion = new NativeFunction(
-    Module.findExportByName('libSystem.B.dylib', 'mach_vm_region'),
+    sysMod.getExportByName('mach_vm_region'),
     'int',
     ['uint32', 'pointer', 'pointer', 'int', 'pointer', 'pointer', 'pointer']
 );
@@ -360,6 +361,14 @@ function ensureTrampolineArena(mainHost, targetRels) {
         remainingRels.add(rel);
     }
 
+    const occupiedTramps = new Set();
+    for (const e of patchedHooks.values()) {
+        occupiedTramps.add(e.trampHost.toString());
+    }
+    for (const s of reusedTramps.values()) {
+        occupiedTramps.add(s.toString());
+    }
+
     const isSlotReserved = (addr) => {
         for (const s of trampSlots) {
             if (addr.compare(s.add(8)) < 0 && addr.add(8).compare(s) > 0) {
@@ -368,6 +377,11 @@ function ensureTrampolineArena(mainHost, targetRels) {
         }
         for (const s of reusedTramps.values()) {
             if (addr.compare(s.add(8)) < 0 && addr.add(8).compare(s) > 0) {
+                return true;
+            }
+        }
+        for (const e of patchedHooks.values()) {
+            if (addr.compare(e.trampHost.add(8)) < 0 && addr.add(8).compare(e.trampHost) > 0) {
                 return true;
             }
         }
@@ -406,6 +420,10 @@ function ensureTrampolineArena(mainHost, targetRels) {
     let off = padStart;
     while (off + 8 <= padLimit) {
         const cand = mainHost.add(off);
+        if (occupiedTramps.has(cand.toString())) {
+            off += 8;
+            continue;
+        }
         const w0Cand = cand.readU32();
         const w1Cand = cand.add(4).readU32();
         if (w0Cand === 0 && w1Cand === 0) {
@@ -418,6 +436,7 @@ function ensureTrampolineArena(mainHost, targetRels) {
         const matchedRel = matchAt(off, cand);
         if (matchedRel !== null) {
             reusedTramps.set(matchedRel, cand);
+            occupiedTramps.add(cand.toString());
             remainingRels.delete(matchedRel);
             off += 8;
             continue;
