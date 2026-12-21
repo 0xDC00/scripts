@@ -12,7 +12,7 @@ const LOG_UI = false; // Enable to discover widget contexts.
 const OFFSET_BODY = 0x588;
 const OFFSET_SPEAKER = 0x658;
 
-trans.replace(text => text.replace(/\r\n?/g, "\n").trim());
+trans.replace(text => text.replace(/\r\n?/g, "\n").trim() || null);
 
 const genericHandler = trans.send(text => text, "200+");
 const scrollHandler = trans.send(text => text, 200);
@@ -35,9 +35,6 @@ const talkWindow = source => ({
             return;
         }
         const body = thiz.add(OFFSET_BODY).readFTextStringUE5();
-        if (!body) {
-            return;
-        }
         const speaker = thiz.add(OFFSET_SPEAKER).readFTextStringUE5();
         genericHandler(speaker ? speaker + "\n" + body : body);
     }
@@ -64,9 +61,6 @@ UE.setHook("/Script/UMG.TextBlock:SetText", {
             return;
         }
         const text = this.thiz.add(0x188).readFTextStringUE5();
-        if (!text) {
-            return;
-        }
         if (isDifficulty) {
             scrollHandler(text);
         } else {
@@ -92,9 +86,6 @@ UE.setHook("/Script/UMG.RichTextBlock:SetText", {
         }
         const body = field.readFTextStringUE5()
             .replace(/<IA\s+tag="[^"]+"\s*\/>/g, "▢");
-        if (!body) {
-            return;
-        }
         if (isSkill) {
             scrollHandler(body);
         } else {
