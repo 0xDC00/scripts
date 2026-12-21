@@ -17,7 +17,7 @@ trans.replace(text => text.replace(/\r\n?/g, "\n").trim());
 const genericHandler = trans.send(text => text, "200+");
 const scrollHandler = trans.send(text => text, 200);
 
-const talkWindow = {
+const talkWindow = source => ({
     onEnter(args) {
         this.thiz = args[0];
     },
@@ -29,7 +29,7 @@ const talkWindow = {
             !ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkEvent_Caption_OP_C") &&
             !ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkEvent_Caption_telop_C") &&
             !ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkEvent_Caption_C")) {
-            if (LOG_UI) logUI(ctx, thiz.add(OFFSET_BODY));
+            if (LOG_UI) logUI(source, ctx, thiz.add(OFFSET_BODY));
             return;
         }
         const body = thiz.add(OFFSET_BODY).readFTextStringUE5();
@@ -37,11 +37,12 @@ const talkWindow = {
         const speaker = thiz.add(OFFSET_SPEAKER).readFTextStringUE5();
         genericHandler(speaker ? speaker + "\n" + body : body);
     }
-};
+});
 
 // Reflect skips the first page.
-UE.setHook("/Script/mucha.CPP_WBP_TalkWindow:HandleOpenAnimationFinished", talkWindow);
-UE.setHook("/Script/mucha.CPP_WBP_TalkWindow:Reflect", talkWindow);
+for (const method of ["HandleOpenAnimationFinished", "Reflect"]) {
+    UE.setHook("/Script/mucha.CPP_WBP_TalkWindow:" + method, talkWindow("TalkWindow:" + method));
+}
 
 const setters = new Set();
 
@@ -69,7 +70,7 @@ UE.setHook("/Script/UMG.RichTextBlock:SetText", {
         const ctx = UE.getObjectFullName(this.thiz);
         const field = this.thiz.add(0x188);
         if (!ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Text_Description")) {
-            if (LOG_UI) logUI(ctx, field);
+            if (LOG_UI) logUI("RichTextBlock:SetText", ctx, field);
             return;
         }
         const body = field.readFTextStringUE5()
@@ -89,15 +90,15 @@ function hookNativeLogger(thiz) {
                 !ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Text_Title") &&
                 !ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Text_Description") &&
                 !ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Page")) {
-                logUI(ctx, args[1]);
+                logUI("TextBlock:SetText native", ctx, args[1]);
             }
         }
     });
 }
 
-function logUI(ctx, field) {
+function logUI(source, ctx, field) {
     const text = field.readFTextStringUE5();
     if (!text) return;
-    console.warn("ctx:" + JSON.stringify(ctx));
-    console.warn("ctxStr:" + JSON.stringify(text) + "\n");
+    console.warn(`[${source}] ctx:${JSON.stringify(ctx)}`);
+    console.warn(`[${source}] ctxStr:${JSON.stringify(text)}\n`);
 }
