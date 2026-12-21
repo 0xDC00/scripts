@@ -354,19 +354,28 @@ function readFTextStringUE5(address) {
     const data = address.readPointer();
     const history = data.add(0x18).readPointer();
     const owner = data.add(0x20).readPointer();
-    let str = data.add(0x20);
-    // Indirect text repeats the history and owner pointers.
-    if (!history.isNull() && !owner.isNull() &&
-        history.readPointer().equals(history) &&
-        history.add(POINTER_SIZE).readPointer().equals(owner)) {
+    let str;
+    if (!owner.isNull() && history.equals(owner.add(0x10)) &&
+        history.readPointer().equals(history) && history.add(8).readPointer().equals(owner)) {
         const display = history.add(0x20).readPointer();
         if (display.isNull()) return '';
         str = display.add(0x10);
+    } else {
+        for (const offset of [0x10, 0x18, 0x20, 0x28]) {
+            const candidate = data.add(offset);
+            const num = candidate.add(8).readS32();
+            if (num <= 0 || num > candidate.add(12).readS32() || candidate.readPointer().isNull()) continue;
+            str = candidate;
+            break;
+        }
+        if (!str) return '';
+        if (str.equals(data.add(0x20))) {
+            const display = data.add(0x30).readPointer();
+            if (!display.isNull()) str = display.add(8);
+        }
     }
-
-    const length = str.add(POINTER_SIZE).readU32();
-    if (length === 0) return '';
-    return str.readPointer().readUtf16String(length - 1);
+    const length = str.add(8).readU32();
+    return length === 0 ? '' : str.readPointer().readUtf16String(length - 1);
 }
 
 /**
