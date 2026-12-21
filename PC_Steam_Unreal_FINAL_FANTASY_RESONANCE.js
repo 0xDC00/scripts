@@ -42,7 +42,6 @@ const talkWindow = {
 UE.setHook("/Script/mucha.CPP_WBP_TalkWindow:HandleOpenAnimationFinished", talkWindow);
 UE.setHook("/Script/mucha.CPP_WBP_TalkWindow:Reflect", talkWindow);
 
-const sendTitle = trans.send(text => text, 200);
 const setters = new Set();
 
 UE.setHook("/Script/UMG.TextBlock:SetText", {
@@ -52,14 +51,10 @@ UE.setHook("/Script/UMG.TextBlock:SetText", {
     },
     onLeave() {
         const ctx = UE.getObjectFullName(this.thiz);
-        if (ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Text_Title")) {
-            const title = this.thiz.add(0x188).readFTextStringUE5();
-            if (title) sendPage(title);
-            return;
-        }
-        if (!ctx.endsWith(".WBP_TitleLayout_C.WidgetTree.CommonTextBlock")) return;
+        if (!ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Text_Title") &&
+            !ctx.endsWith(".WBP_TitleLayout_C.WidgetTree.CommonTextBlock")) return;
         const text = this.thiz.add(0x188).readFTextStringUE5();
-        if (text) sendTitle(text);
+        if (text) sendPage(text);
     }
 });
 
