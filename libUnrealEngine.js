@@ -345,11 +345,13 @@ function readFTextString(address) {
 
     if (!data.add(POINTER_SIZE).readPointer().isNull()) {
         if (data.add(0x30).readPointer().isNull()) return '';
+        let str;
         try {
-            const str = data.add(0x18).readPointer().add(0x38).readPointer().add(0x20).readPointer();
-            return readDisplayString(str);
-        } catch {}
-        return readDisplayString(data.add(0x28));
+            str = data.add(0x18).readPointer().add(0x38).readPointer().add(0x20).readPointer();
+        } catch {
+            str = data.add(0x28);
+        }
+        return readDisplayString(str);
     }
 
     const length = data.add(0x30).readU32();
