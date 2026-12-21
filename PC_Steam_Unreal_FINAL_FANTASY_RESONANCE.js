@@ -41,7 +41,6 @@ UE.setHook("/Script/mucha.CPP_WBP_TalkWindow:HandleOpenAnimationFinished", talkW
 UE.setHook("/Script/mucha.CPP_WBP_TalkWindow:Reflect", talkWindow);
 
 const sendTitle = trans.send(text => text, 200);
-const sendTutorial = trans.send(text => text, "200+");
 const tutorialKeys = { Unit_Move: "WASD", Unit_Dash: "L Shift" };
 const setters = new Set();
 
@@ -54,7 +53,7 @@ UE.setHook("/Script/UMG.TextBlock:SetText", {
         const ctx = UE.getObjectFullName(this.thiz);
         if (ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Text_Title")) {
             const title = this.thiz.add(0x188).readFTextStringUE5().trim();
-            if (title) sendTutorial(title);
+            if (title) sendPage(title);
             return;
         }
         if (!ctx.endsWith(".WBP_TitleLayout_C.WidgetTree.CommonTextBlock")) return;
@@ -77,7 +76,7 @@ UE.setHook("/Script/UMG.RichTextBlock:SetText", {
         const body = field.readFTextStringUE5()
             .replace(/<IA tag="([^"]+)"\s*\/>/g, (_, tag) => "[" + (tutorialKeys[tag] || tag) + "]")
             .replace(/\r\n?/g, "\n").trim();
-        if (body) sendTutorial(body);
+        if (body) sendPage(body);
     }
 });
 
