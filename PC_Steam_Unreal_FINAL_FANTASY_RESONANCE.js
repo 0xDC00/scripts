@@ -8,34 +8,56 @@
 
 const UE = require("./libUnrealEngine.js");
 
-const LOG_UI = false;
-const sendPage = trans.send(page => page, "200+");
-const talk = ".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkWindow_C.WidgetTree.";
-let speaker = "";
+const LOG_UI = false; // Enable to discover widget contexts.
+const OFFSET_BODY = 0x588;
+const OFFSET_SPEAKER = 0x658;
 
-// TextBlock and RichTextBlock share this SetText prologue.
-const pattern = "48 89 5C 24 10 48 89 74 24 18 57 48 83 EC 50 48 8B F9 48 8B F2 48 8B 0A 48 8B 9F ?? ?? ?? ?? 48 3B D9 74 25";
-const setters = Process.enumerateModules()[0].enumerateRanges("r-x").flatMap(r => Memory.scanSync(r.base, r.size, pattern));
-if (setters.length !== 2) throw new Error("Expected two SetText functions, found " + setters.length);
-for (const { address } of setters) {
-    Interceptor.attach(address, { onEnter: onText });
+const sendPage = trans.send(page => page, "200+");
+
+const talkWindow = {
+    onEnter(args) {
+        this.thiz = args[0];
+    },
+    onLeave() {
+        const thiz = this.thiz;
+        const ctx = UE.getObjectFullName(thiz);
+        if (!ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkWindow_C")) {
+            if (LOG_UI) logUI(ctx, thiz.add(OFFSET_BODY));
+            return;
+        }
+        const body = thiz.add(OFFSET_BODY).readFTextStringUE5().replace(/\r\n?/g, "\n").trim();
+        if (!body) return;
+        const speaker = thiz.add(OFFSET_SPEAKER).readFTextStringUE5().trim();
+        sendPage(speaker ? speaker + "\n" + body : body);
+    }
+};
+
+// Reflect skips the first page.
+UE.setHook("/Script/mucha.CPP_WBP_TalkWindow:HandleOpenAnimationFinished", talkWindow);
+UE.setHook("/Script/mucha.CPP_WBP_TalkWindow:Reflect", talkWindow);
+
+if (LOG_UI) {
+    const setters = new Set();
+    UE.setHook("/Script/UMG.TextBlock:SetText", {
+        onEnter(args) {
+            // The VM wrapper dispatches to the same virtual setter used by native menus.
+            const setter = args[0].readPointer().add(0x358).readPointer();
+            if (setters.has(setter.toString())) return;
+            setters.add(setter.toString());
+            Interceptor.attach(setter, {
+                onEnter(args) {
+                    logUI(UE.getObjectFullName(args[0]), args[1]);
+                }
+            });
+        }
+    });
 }
 
-function onText(args) {
-    const ctx = UE.getObjectFullName(args[0]);
-    if (ctx.endsWith(talk + "Text_Name")) {
-        speaker = readUI(args[1]).trim();
-    } else if (ctx.endsWith(talk + "m_pTextBlock")) {
-        const body = readUI(args[1]).replace(/\r\n?/g, "\n").trim();
-        if (!body) return;
-        sendPage(speaker ? speaker + "\n" + body : body);
-        speaker = "";
-    } else if (LOG_UI) {
-        const text = readUI(args[1]);
-        if (!text) return;
-        console.warn("ctx:" + JSON.stringify(ctx));
-        console.warn("ctxStr:" + JSON.stringify(text) + "\n");
-    }
+function logUI(ctx, field) {
+    const text = readUI(field);
+    if (!text) return;
+    console.warn("ctx:" + JSON.stringify(ctx));
+    console.warn("ctxStr:" + JSON.stringify(text) + "\n");
 }
 
 function readUI(field) {
