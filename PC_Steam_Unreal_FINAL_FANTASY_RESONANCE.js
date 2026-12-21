@@ -14,7 +14,8 @@ const OFFSET_SPEAKER = 0x658;
 
 trans.replace(text => text.replace(/\r\n?/g, "\n").trim());
 
-const sendPage = trans.send(text => text, "200+");
+const genericHandler = trans.send(text => text, "200+");
+const scrollHandler = trans.send(text => text, 200);
 
 const talkWindow = {
     onEnter(args) {
@@ -34,7 +35,7 @@ const talkWindow = {
         const body = thiz.add(OFFSET_BODY).readFTextStringUE5();
         if (!body) return;
         const speaker = thiz.add(OFFSET_SPEAKER).readFTextStringUE5();
-        sendPage(speaker ? speaker + "\n" + body : body);
+        genericHandler(speaker ? speaker + "\n" + body : body);
     }
 };
 
@@ -51,10 +52,12 @@ UE.setHook("/Script/UMG.TextBlock:SetText", {
     },
     onLeave() {
         const ctx = UE.getObjectFullName(this.thiz);
-        if (!ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Text_Title") &&
-            !ctx.endsWith(".WBP_TitleLayout_C.WidgetTree.CommonTextBlock")) return;
+        const isDifficulty = ctx.endsWith(".WBP_TitleLayout_C.WidgetTree.CommonTextBlock");
+        if (!isDifficulty && !ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Text_Title")) return;
         const text = this.thiz.add(0x188).readFTextStringUE5();
-        if (text) sendPage(text);
+        if (!text) return;
+        if (isDifficulty) scrollHandler(text);
+        else genericHandler(text);
     }
 });
 
@@ -71,7 +74,7 @@ UE.setHook("/Script/UMG.RichTextBlock:SetText", {
         }
         const body = field.readFTextStringUE5()
             .replace(/<IA\s+tag="[^"]+"\s*\/>/g, "▢");
-        if (body) sendPage(body);
+        if (body) genericHandler(body);
     }
 });
 
