@@ -311,7 +311,6 @@ function setHook(fullName, callbackOrProbe) {
     }
 }
 
-// Return null for an invalid candidate, distinct from a valid empty FString.
 function readDisplayString(str) {
     const buffer = str.readPointer();
     const num = str.add(POINTER_SIZE).readS32();
@@ -326,7 +325,6 @@ function readFTextString(address) {
     try {
         return readTextData(address.readPointer());
     } catch {
-        // Unreadable fields or an unsupported layout.
         return '';
     }
 }
@@ -335,8 +333,7 @@ function readTextData(data) {
     if (data.isNull()) return '';
 
     if (POINTER_SIZE === 8) {
-        // Localized UE5 text: the observed history repeats the pointer
-        // pair at +0x18. Check both halves before following its display pointer.
+        // UE5 indirect text repeats the history and owner pointers.
         const history = data.add(0x18).readPointer();
         const owner = data.add(0x20).readPointer();
         let indirect = false;
@@ -344,31 +341,29 @@ function readTextData(data) {
             try {
                 indirect = history.readPointer().equals(history) &&
                     history.add(POINTER_SIZE).readPointer().equals(owner);
-            } catch { /* Other layouts can have non-pointer fields here. */ }
+            } catch {}
         }
         if (indirect) {
             const display = history.add(0x20).readPointer();
             return display.isNull() ? '' : readDisplayString(display.add(0x10)) ?? '';
         }
 
-        // Inline UE5 text: Num and Max overlap a UE4 pointer at +0x28.
-        // Only accept a populated, terminated string with consistent bounds.
+        // UE5 inline length and capacity overlap a UE4 pointer.
         if (data.add(0x28).readS32() > 0) {
             try {
                 const inline = readDisplayString(data.add(0x20));
                 if (inline !== null) return inline;
-            } catch { /* Not a readable inline string. */ }
+            } catch {}
         }
     }
 
-    // Preserve the original UE4 selection, including its empty-text guard.
     if (!data.add(POINTER_SIZE).readPointer().isNull()) {
         if (data.add(0x30).readPointer().isNull()) return '';
         try {
             const str = data.add(0x18).readPointer().add(0x38).readPointer().add(0x20).readPointer();
             const text = readDisplayString(str);
             if (text !== null) return text;
-        } catch { /* Some histories store the string directly. */ }
+        } catch {}
         return readDisplayString(data.add(0x28)) ?? '';
     }
 
