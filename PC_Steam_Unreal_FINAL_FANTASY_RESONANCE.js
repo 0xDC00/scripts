@@ -66,24 +66,8 @@ function hookNativeLogger(thiz) {
 }
 
 function logUI(ctx, field) {
-    const text = readUI(field);
+    const text = field.readFTextStringUE5();
     if (!text) return;
     console.warn("ctx:" + JSON.stringify(ctx));
     console.warn("ctxStr:" + JSON.stringify(text) + "\n");
-}
-
-function readUI(field) {
-    const data = field.readPointer();
-    const num = data.add(0x20).readS32();
-    let str;
-    if (data.add(0x18).readS32() === -1) {
-        const display = data.add(0x30).readPointer();
-        str = display.isNull() ? data.add(0x20) : display.add(8);
-    } else if (num > 0 && num <= data.add(0x24).readS32()) {
-        str = data.add(0x18);
-    } else {
-        return field.readFTextStringUE5();
-    }
-    const length = str.add(8).readU32();
-    return length === 0 ? "" : str.readPointer().readUtf16String(length - 1);
 }
