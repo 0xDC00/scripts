@@ -48,7 +48,7 @@ UE.setHook("/Script/UMG.TextBlock:SetText", {
     },
     onLeave() {
         if (!UE.getObjectFullName(this.thiz).endsWith(titleContext)) return;
-        const text = readUI(this.thiz.add(0x188)).replace(/\r\n?/g, "\n").trim();
+        const text = this.thiz.add(0x188).readFTextStringUE5().replace(/\r\n?/g, "\n").trim();
         if (text) sendTitle(text);
     }
 });
