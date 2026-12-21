@@ -21,9 +21,9 @@ const talkWindow = {
         const thiz = this.thiz;
         const ctx = UE.getObjectFullName(thiz);
         if (!ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkWindow_C")) return;
-        const body = thiz.add(OFFSET_BODY).readFTextString().replace(/\r\n?/g, "\n").trim();
+        const body = thiz.add(OFFSET_BODY).readFTextStringUE5().replace(/\r\n?/g, "\n").trim();
         if (!body) return;
-        const speaker = thiz.add(OFFSET_SPEAKER).readFTextString().trim();
+        const speaker = thiz.add(OFFSET_SPEAKER).readFTextStringUE5().trim();
         sendPage(speaker ? speaker + "\n" + body : body);
     }
 };
