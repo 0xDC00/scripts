@@ -18,6 +18,27 @@ const genericHandler = trans.send(text => text, "200+");
 const chapterHandler = trans.send(text => text, "200+ +");
 const scrollHandler = trans.send(text => text, 200);
 
+// Center captions can change pages without calling Reflect.
+let caption;
+
+function readCaption() {
+    const text = caption.window.add(0x588).readFTextStringUE5();
+    if (text !== caption.text) {
+        caption.text = text;
+        genericHandler(text);
+    }
+}
+
+UE.setHook("/Script/mucha.CPP_WBP_TalkWindow:HandleCloseAnimationFinished", {
+    onEnter(args) {
+        if (caption && args[0].equals(caption.window)) {
+            clearInterval(caption.timer);
+            readCaption();
+            caption = null;
+        }
+    }
+});
+
 const talkWindow = source => ({
     onEnter(args) {
         this.thiz = args[0];
@@ -25,10 +46,19 @@ const talkWindow = source => ({
     onLeave() {
         const thiz = this.thiz;
         const ctx = UE.getObjectFullName(thiz);
+        if (ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkEvent_Caption_telop_C")) {
+            if (!caption || !thiz.equals(caption.window)) {
+                if (caption) {
+                    clearInterval(caption.timer);
+                }
+                caption = { window: thiz, timer: setInterval(readCaption, 80) };
+            }
+            readCaption();
+            return;
+        }
         if (!ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkWindow_C") &&
             !ctx.endsWith(".WBP_Chat_C.WidgetTree.WBP_ChatWindow_C") &&
             !ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkEvent_Caption_OP_C") &&
-            !ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkEvent_Caption_telop_C") &&
             !ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkEvent_Caption_C") &&
             !ctx.endsWith(".WBP_Btl_UnitUILayout_C:DelaySetEntyVM") &&
             !ctx.endsWith(".WBP_Btl_UnitUILayout_C:SetCPP_VM_Battle")
