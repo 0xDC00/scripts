@@ -105,6 +105,15 @@ console.warn('[Compatibility]');
 console.warn('Ryujinx AppleHv (macOS Hypervisor.framework)');
 
 /**
+ * Emit verbose internal diagnostics only when `globalThis.APPLEHV_DEBUG === true`.
+ */
+function debugLog(...args) {
+    if (globalThis.APPLEHV_DEBUG === true) {
+        console.log(...args);
+    }
+}
+
+/**
  * Flush instruction cache for patched host/guest shared memory.
  * @param {NativePointer} addr
  * @param {number} size
@@ -216,7 +225,7 @@ function findGuestMemoryBlock() {
     guestMemBase = bestStart;
     guestMemSize = bestSize;
     guestDramRegions = bestRegions;
-    console.log('AppleHv guest DRAM block:', guestMemBase, 'size=0x' + guestMemSize.toString(16));
+    debugLog('AppleHv guest DRAM block:', guestMemBase, 'size=0x' + guestMemSize.toString(16));
     return { base: guestMemBase, size: guestMemSize, regions: guestDramRegions };
 }
 
@@ -306,7 +315,7 @@ function findMainNsoDram(sampleOffsets) {
     const matched = [];
     for (const cand of nsoCandidates) {
         const ok = matchesOffsets(cand.host, cand.imgSz);
-        console.log('NSO candidate: dram=0x' + cand.dramOff.toString(16) + ' host=' + cand.host + ' size=0x' + cand.imgSz.toString(16) + ' match=' + ok);
+        debugLog('NSO candidate: dram=0x' + cand.dramOff.toString(16) + ' host=' + cand.host + ' size=0x' + cand.imgSz.toString(16) + ' match=' + ok);
         if (ok) {
             matched.push(cand);
         }
@@ -1085,7 +1094,7 @@ function installGuestHook(rel, op) {
     hostAddr.writeU32(SVC_HOOK_INSN);
     flushIcache(hostAddr, 4);
 
-    console.log(
+    debugLog(
         'AppleHv hook installed: guest=0x' + guestVa.toString(16) +
         ' host=' + hostAddr +
         ' orig=0x' + origInsn.toString(16).padStart(8, '0') +
@@ -1155,7 +1164,7 @@ function installHvSvcHook() {
                     if (mainGuestBase === null) {
                         throw new Error('Failed to map main NSO DRAM offset 0x' + mainDramOffset.toString(16) + ' in TTBR0_EL1');
                     }
-                    console.log(
+                    debugLog(
                         'TTBR0_EL1 resolved: ipa=0x' + ttbr0Ipa.toString(16) +
                         ' host=' + ttbr0Host +
                         ' pages=' + ipaToHost.size +
@@ -1319,7 +1328,7 @@ void onLeave(GumInvocationContext * ic) {
         onEnter: svcCModule.onEnter,
         onLeave: svcCModule.onLeave,
     });
-    console.log('AppleHv Hypervisor hook attached at hv_vcpu_get_sys_reg:', hv_vcpu_get_sys_reg_ptr);
+    debugLog('AppleHv Hypervisor hook attached at hv_vcpu_get_sys_reg:', hv_vcpu_get_sys_reg_ptr);
 }
 
 /**
