@@ -92,6 +92,7 @@ let ttbr0Host = null;
 let ttbr0RangeSize = 0;
 let pendingHookEntries = [];
 let trampSlots = [];
+const reusedTramps = new Map(); // rel -> trampHost already populated with exact [relocInsn, branchBack]
 let svcCModule = null;
 let jsAgentCallback = null;
 let svcSiteListener = null;
@@ -325,14 +326,14 @@ function findMainNsoDram(sampleOffsets) {
 }
 
 /**
- * Reserve 8-byte executable trampoline slots inside verified unused header/alignment padding
- * immediately following `MOD0` (`modOff + 0x1c`) before the first `.text` instruction on page 0.
+ * Reserve or reuse 8-byte executable trampoline slots inside verified unused header/alignment
+ * padding immediately following `MOD0` (`modOff + 0x1c`) before the first `.text` instruction.
+ * Reusing an existing matching trampoline lets detach + re-attach work in the same session
+ * without clearing active trampolines or touching literal pools.
+ * @param {NativePointer} mainHost
+ * @param {number[]} targetRels
  */
-function ensureTrampolineArena(mainHost, maxHookOff, neededCount) {
-    if (trampSlots.length >= neededCount) {
-        return;
-    }
-
+function ensureTrampolineArena(mainHost, targetRels) {
     const w0 = mainHost.readU32();
     const modOff = mainHost.add(4).readU32();
     const isForwardB = ((w0 & 0xfe000000) >>> 0) === 0x14000000;
@@ -347,31 +348,89 @@ function ensureTrampolineArena(mainHost, maxHookOff, neededCount) {
 
     const padStart = modOff + 0x1c;
     const padLimit = isForwardB ? Math.min(0x1000, (w0 & 0x03ffffff) * 4) : 0x1000;
+    const dummyBase = uint64('0x100000000');
 
-    // Scan only the contiguous zero-padded gap directly after MOD0, stopping at the
-    // first non-zero word so no code or literal pools in `.text` are ever touched.
-    let zeroRunEnd = padStart;
-    while (zeroRunEnd + 4 <= padLimit && mainHost.add(zeroRunEnd).readU32() === 0) {
-        zeroRunEnd += 4;
+    // Precompute expected [relocInsn, branchBack] pairs for each target offset (ASLR-independent).
+    const remainingRels = new Set();
+    const expectedByRel = new Map();
+    for (const rel of targetRels) {
+        if (reusedTramps.has(rel)) {
+            continue;
+        }
+        remainingRels.add(rel);
     }
 
-    const isSlotReserved = (addr) =>
-        trampSlots.some((s) => addr.compare(s.add(8)) < 0 && addr.add(8).compare(s) > 0);
-
-    for (let off = padStart; off + 8 <= zeroRunEnd; off += 8) {
-        const cand = mainHost.add(off);
-        if (!isSlotReserved(cand)) {
-            trampSlots.push(cand);
-            if (trampSlots.length >= neededCount) {
-                return;
+    const isSlotReserved = (addr) => {
+        for (const s of trampSlots) {
+            if (addr.compare(s.add(8)) < 0 && addr.add(8).compare(s) > 0) {
+                return true;
             }
         }
+        for (const s of reusedTramps.values()) {
+            if (addr.compare(s.add(8)) < 0 && addr.add(8).compare(s) > 0) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    const matchAt = (off, cand) => {
+        const wA = cand.readU32();
+        const wB = cand.add(4).readU32();
+        for (const rel of remainingRels) {
+            let exp = expectedByRel.get(rel);
+            if (exp === undefined) {
+                const origInsn = mainHost.add(rel).readU32();
+                const fakeGuestVa = dummyBase.add(rel);
+                const fakeTrampVa = dummyBase.add(off);
+                try {
+                    const rInsn = relocateTrampolineInsn(origInsn, fakeGuestVa, fakeTrampVa);
+                    const bBack = encodeBranch(fakeTrampVa.add(4), fakeGuestVa.add(4));
+                    exp = [rInsn, bBack];
+                } catch (_) {
+                    exp = null;
+                }
+                expectedByRel.set(rel, exp);
+            }
+            if (exp !== null && wA === exp[0] && wB === exp[1]) {
+                return rel;
+            }
+            // Note: expected depends on tramp off for PC-rel, so recompute if another offset needed
+            expectedByRel.delete(rel);
+        }
+        return null;
+    };
+
+    // Walk contiguous padding/existing-trampoline region from padStart, stopping as soon as
+    // we hit an unrecognized non-zero word (the start of `.text`).
+    let off = padStart;
+    while (off + 8 <= padLimit) {
+        const cand = mainHost.add(off);
+        const w0Cand = cand.readU32();
+        const w1Cand = cand.add(4).readU32();
+        if (w0Cand === 0 && w1Cand === 0) {
+            if (!isSlotReserved(cand) && trampSlots.length < remainingRels.size) {
+                trampSlots.push(cand);
+            }
+            off += 8;
+            continue;
+        }
+        const matchedRel = matchAt(off, cand);
+        if (matchedRel !== null) {
+            reusedTramps.set(matchedRel, cand);
+            remainingRels.delete(matchedRel);
+            off += 8;
+            continue;
+        }
+        break;
     }
 
-    throw new Error(
-        'Failed to reserve ' + neededCount + ' 8-byte trampoline slot(s) in NSO page-0 padding [0x' +
-        padStart.toString(16) + ', 0x' + zeroRunEnd.toString(16) + ')'
-    );
+    if (trampSlots.length < remainingRels.size) {
+        throw new Error(
+            'Failed to reserve ' + remainingRels.size + ' 8-byte trampoline slot(s) in NSO page-0 padding [0x' +
+            padStart.toString(16) + ', 0x' + off.toString(16) + ')'
+        );
+    }
 }
 
 /**
@@ -942,20 +1001,37 @@ function installGuestHook(rel, op) {
         throw new Error('Guest instruction at 0x' + guestVa.toString(16) + ' is already patched');
     }
 
-    if (trampSlots.length === 0) {
-        throw new Error('Out of trampoline space');
+    const reusedHost = reusedTramps.get(rel);
+    let trampHost;
+    let trampRel;
+    let trampGuestVa;
+    let relocatedInsn;
+    let branchBack;
+
+    if (reusedHost !== undefined) {
+        trampHost = reusedHost;
+        trampRel = uint64(trampHost.sub(mainDramHost).toString());
+        trampGuestVa = mainGuestBase.add(trampRel);
+        relocatedInsn = relocateTrampolineInsn(origInsn, guestVa, trampGuestVa);
+        branchBack = encodeBranch(trampGuestVa.add(4), guestVa.add(4));
+        reusedTramps.delete(rel);
+    } else {
+        if (trampSlots.length === 0) {
+            throw new Error('Out of trampoline space');
+        }
+        trampHost = trampSlots[0];
+        trampRel = uint64(trampHost.sub(mainDramHost).toString());
+        trampGuestVa = mainGuestBase.add(trampRel);
+        relocatedInsn = relocateTrampolineInsn(origInsn, guestVa, trampGuestVa);
+        branchBack = encodeBranch(trampGuestVa.add(4), guestVa.add(4));
+        trampSlots.shift();
     }
 
-    const trampHost = trampSlots[0];
-    const trampRel = uint64(trampHost.sub(mainDramHost).toString());
-    const trampGuestVa = mainGuestBase.add(trampRel);
-    const relocatedInsn = relocateTrampolineInsn(origInsn, guestVa, trampGuestVa);
-    const branchBack = encodeBranch(trampGuestVa.add(4), guestVa.add(4));
-    trampSlots.shift();
-
-    trampHost.writeU32(relocatedInsn);
-    trampHost.add(4).writeU32(branchBack);
-    flushIcache(trampHost, 8);
+    if (trampHost.readU32() !== relocatedInsn || trampHost.add(4).readU32() !== branchBack) {
+        trampHost.writeU32(relocatedInsn);
+        trampHost.add(4).writeU32(branchBack);
+        flushIcache(trampHost, 8);
+    }
 
     const tableIdx = nativeHookCount.readU32();
     if (tableIdx < MAX_HOOKS) {
@@ -1269,23 +1345,22 @@ function setHook(object, dfVer) {
 
     findGuestMemoryBlock();
     const { host } = findMainNsoDram(relativeOffsets);
-    const maxOff = Math.max(...relativeOffsets);
 
     if (mainGuestBase !== null) {
-        const unpatchedCount = relativeOffsets.filter(
+        const unpatchedRels = relativeOffsets.filter(
             (rel) => !patchedHooks.has(mainGuestBase.add(rel).toString(10))
-        ).length;
-        ensureTrampolineArena(host, maxOff, unpatchedCount);
+        );
+        ensureTrampolineArena(host, unpatchedRels);
         for (const [rel, op] of entries) {
             operations[mainGuestBase.add(rel).toString(10)] = op;
             installGuestHook(rel, op);
         }
     } else {
-        const distinctRels = new Set(pendingHookEntries.map(([r]) => r));
-        for (const rel of relativeOffsets) {
-            distinctRels.add(rel);
-        }
-        ensureTrampolineArena(host, maxOff, distinctRels.size);
+        const distinctRels = Array.from(new Set([
+            ...pendingHookEntries.map(([r]) => r),
+            ...relativeOffsets,
+        ]));
+        ensureTrampolineArena(host, distinctRels);
         pendingHookEntries.push(...entries);
         installHvSvcHook();
     }
