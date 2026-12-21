@@ -311,44 +311,70 @@ function setHook(fullName, callbackOrProbe) {
     }
 }
 
+// Return null for an invalid candidate, distinct from a valid empty FString.
+function readDisplayString(str) {
+    const buffer = str.readPointer();
+    const num = str.add(POINTER_SIZE).readS32();
+    const max = str.add(POINTER_SIZE + 4).readS32();
+    if (num < 0 || num > max || num > 0x100000) return null;
+    if (num === 0) return '';
+    if (buffer.isNull() || buffer.add(2 * (num - 1)).readU16() !== 0) return null;
+    return num === 1 ? '' : buffer.readUtf16String(num - 1);
+}
+
 function readFTextString(address) {
-    const data = address.readPointer();
-    //console.log(hexdump(data));
+    try {
+        return readTextData(address.readPointer());
+    } catch {
+        // Unreadable fields or an unsupported layout.
+        return '';
+    }
+}
 
-    let length;
-    let value;
-    const ptr1 = data.add(POINTER_SIZE).readPointer();
-    if (ptr1.isNull() !== true) {
+function readTextData(data) {
+    if (data.isNull()) return '';
+
+    if (POINTER_SIZE === 8) {
+        // Localized UE5 text: the observed history repeats the pointer
+        // pair at +0x18. Check both halves before following its display pointer.
+        const history = data.add(0x18).readPointer();
+        const owner = data.add(0x20).readPointer();
+        let indirect = false;
+        if (!history.isNull() && !owner.isNull()) {
+            try {
+                indirect = history.readPointer().equals(history) &&
+                    history.add(POINTER_SIZE).readPointer().equals(owner);
+            } catch { /* Other layouts can have non-pointer fields here. */ }
+        }
+        if (indirect) {
+            const display = history.add(0x20).readPointer();
+            return display.isNull() ? '' : readDisplayString(display.add(0x10)) ?? '';
+        }
+
+        // Inline UE5 text: Num and Max overlap a UE4 pointer at +0x28.
+        // Only accept a populated, terminated string with consistent bounds.
+        if (data.add(0x28).readS32() > 0) {
+            try {
+                const inline = readDisplayString(data.add(0x20));
+                if (inline !== null) return inline;
+            } catch { /* Not a readable inline string. */ }
+        }
+    }
+
+    // Preserve the original UE4 selection, including its empty-text guard.
+    if (!data.add(POINTER_SIZE).readPointer().isNull()) {
+        if (data.add(0x30).readPointer().isNull()) return '';
         try {
-            if (data.add(0x30).readPointer().isNull() === true)
-                return ''; // force empty
-
-            const data2 = data.add(0x18).readPointer().add(0x38).readPointer().add(0x20).readPointer();
-            value = data2.readPointer();
-            length = data2.add(POINTER_SIZE).readU32();
-        }
-        catch {
-            console.error("ERROR: " + address + ' ' + data);
-            console.error(hexdump(data));
-            value = data.add(0x28).readPointer();
-            length = data.add(0x30).readU32();
-        }
-    }
-    else {
-        length = data.add(0x30).readU32();
-        const len = data.add(0x40).readU32();
-        if (length === len) {
-            value = data.add(0x28).readPointer();
-        }
-        else {
-            value = data.add(0x48).readPointer();
-            length = data.add(0x50).readU32();
-        }
-
+            const str = data.add(0x18).readPointer().add(0x38).readPointer().add(0x20).readPointer();
+            const text = readDisplayString(str);
+            if (text !== null) return text;
+        } catch { /* Some histories store the string directly. */ }
+        return readDisplayString(data.add(0x28)) ?? '';
     }
 
-    if (length === 0) return '';
-    return value.readUtf16String(length - 1);
+    const length = data.add(0x30).readU32();
+    const offset = length === data.add(0x40).readU32() ? 0x28 : 0x48;
+    return readDisplayString(data.add(offset)) ?? '';
 }
 
 /**
