@@ -13,7 +13,7 @@ const OFFSET_BODY = 0x588;
 const OFFSET_SPEAKER = 0x658;
 
 function replaceButtons(text) {
-    return text.replace(/<IA\s+tag="[^"]+"\s*\/>|<IM\d+>/g, "▢");
+    return text.replace(/<IA\s+tag="[^"]+"\s*\/>/g, "▢");
 }
 
 const sendPage = trans.send(replaceButtons, "200+");
