@@ -15,6 +15,7 @@ trans.replace(text => text
     .replace(/\r\n?/g, "\n").trim() || null);
 
 const genericHandler = trans.send(text => text, "200+");
+const chapterHandler = trans.send(text => text + " ", "200++");
 const scrollHandler = trans.send(text => text, 200);
 
 const talkWindow = source => ({
@@ -59,15 +60,18 @@ UE.setHook("/Script/UMG.TextBlock:SetText", {
     },
     onLeave() {
         const ctx = UE.getObjectFullName(this.thiz);
-        const isDifficulty = ctx.endsWith(".WBP_TitleLayout_C.WidgetTree.CommonTextBlock");
-        if (!isDifficulty &&
-            !ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Text_Title") &&
-            !ctx.endsWith(".WBP_ChapterBegin_C.WidgetTree.WBP_ChapterTitle.WidgetTree.Text_ChapterNo") &&
-            !ctx.endsWith(".WBP_ChapterBegin_C.WidgetTree.WBP_ChapterTitle.WidgetTree.Text_ChapterName")) {
+        let handler;
+        if (ctx.endsWith(".WBP_ChapterBegin_C.WidgetTree.WBP_ChapterTitle.WidgetTree.Text_ChapterNo") ||
+            ctx.endsWith(".WBP_ChapterBegin_C.WidgetTree.WBP_ChapterTitle.WidgetTree.Text_ChapterName")) {
+            handler = chapterHandler;
+        } else if (ctx.endsWith(".WBP_TitleLayout_C.WidgetTree.CommonTextBlock")) {
+            handler = scrollHandler;
+        } else if (ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Text_Title")) {
+            handler = genericHandler;
+        } else {
             return;
         }
-        const text = this.thiz.add(0x188).readFTextStringUE5();
-        isDifficulty ? scrollHandler(text) : genericHandler(text);
+        handler(this.thiz.add(0x188).readFTextStringUE5());
     }
 });
 
