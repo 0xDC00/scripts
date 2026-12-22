@@ -129,7 +129,11 @@ UE.setHook("/Script/UMG.RichTextBlock:SetText", {
         const field = this.thiz.add(0x188);
         const isSkill = ctx.endsWith(".WBP_BattleLayout_C.WidgetTree.WBP_Btl_SkillMsg.WidgetTree.Text") ||
             ctx.endsWith(".WBP_Tooltip.WidgetTree.WBP_Tooltip_Skill_C.WidgetTree.Text_Description");
-        if (!isSkill && !ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Text_Description")) {
+        if (!isSkill &&
+            !ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Text_Description") &&
+            !ctx.endsWith(".WBP_DialogChoiceEntry_C.WidgetTree.Text") &&
+            !ctx.endsWith(".WBP_DialogLayout_C.WidgetTree.WBP_DialogBox.WidgetTree.Text_Message")
+        ) {
             if (LOG_UI) {
                 logUI("RichTextBlock:SetText", ctx, field);
             }
