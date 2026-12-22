@@ -4,6 +4,7 @@
 // @author       [DC]
 // @description  WIP
 NativePointer.prototype.readFTextString = function () { return readFTextString(this) };
+NativePointer.prototype.readFTextStringUE5 = function () { return readFTextStringUE5(this) };
 const POINTER_SIZE = Process.pointerSize;
 const [OFFSET_ID, OFFSET_CLASS, OFFSET_NAME, OFFSET_OUTER] = [0xC, 0x10, 0x18, 0x20];
 const __e = Process.enumerateModules()[0];
@@ -349,6 +350,37 @@ function readFTextString(address) {
 
     if (length === 0) return '';
     return value.readUtf16String(length - 1);
+}
+
+function readFTextStringUE5(address) {
+    const data = address.readPointer();
+    const history = data.add(0x18).readPointer();
+    const owner = data.add(0x20).readPointer();
+    let str;
+    if (!owner.isNull() && history.equals(owner.add(0x10)) &&
+        history.readPointer().equals(history) && history.add(8).readPointer().equals(owner)) {
+        // Indirect display string
+        const display = history.add(0x20).readPointer();
+        if (display.isNull()) return '';
+        str = display.add(0x10);
+    } else {
+        // Inline FString
+        for (const offset of [0x10, 0x18, 0x20, 0x28]) {
+            const candidate = data.add(offset);
+            const num = candidate.add(POINTER_SIZE).readS32();
+            if (num <= 0 || num > candidate.add(POINTER_SIZE + 4).readS32() || candidate.readPointer().isNull()) continue;
+            str = candidate;
+            break;
+        }
+        if (!str) return '';
+        if (str.equals(data.add(0x20))) {
+            // Localized display string
+            const display = data.add(0x30).readPointer();
+            if (!display.isNull()) str = display.add(8);
+        }
+    }
+    const length = str.add(POINTER_SIZE).readU32();
+    return length === 0 ? '' : str.readPointer().readUtf16String(length - 1);
 }
 
 /**
