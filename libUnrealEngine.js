@@ -367,8 +367,8 @@ function readFTextStringUE5(address) {
         // Inline FString
         for (const offset of [0x10, 0x18, 0x20, 0x28]) {
             const candidate = data.add(offset);
-            const num = candidate.add(8).readS32();
-            if (num <= 0 || num > candidate.add(12).readS32() || candidate.readPointer().isNull()) continue;
+            const num = candidate.add(POINTER_SIZE).readS32();
+            if (num <= 0 || num > candidate.add(POINTER_SIZE + 4).readS32() || candidate.readPointer().isNull()) continue;
             str = candidate;
             break;
         }
@@ -379,7 +379,7 @@ function readFTextStringUE5(address) {
             if (!display.isNull()) str = display.add(8);
         }
     }
-    const length = str.add(8).readU32();
+    const length = str.add(POINTER_SIZE).readU32();
     return length === 0 ? '' : str.readPointer().readUtf16String(length - 1);
 }
 
