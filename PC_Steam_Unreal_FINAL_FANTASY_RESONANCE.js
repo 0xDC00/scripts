@@ -189,4 +189,4 @@ function logUI(source, ctx, field) {
 trans.replace(text => text
     .replace(/<text\s+color="[^"]+">([\s\S]*?)<\/>/g, "$1")
     .replace(/\r\n?/g, "\n")
-    .replace(/^\{MapName\}(.+)\n(.+\n.+)\n(.+\1)$/gm, "$3\n$2").trim() || null);
+    .replace(/^\{\w+\}([\s\S]+?)\n(.+\n.+)\n(.+\1)$/gm, "$3\n$2").trim() || null);
