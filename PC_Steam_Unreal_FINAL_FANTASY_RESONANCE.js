@@ -10,10 +10,6 @@ const UE = require("./libUnrealEngine.js");
 
 const LOG_UI = false; // Enable to discover widget contexts.
 
-trans.replace(text => text
-    .replace(/<text\s+color="[^"]+">([\s\S]*?)<\/>/g, "$1")
-    .replace(/\r\n?/g, "\n").trim() || null);
-
 const genericHandler = trans.send(text => text, "200+");
 const chapterHandler = trans.send(text => text, "200+ +");
 const scrollHandler = trans.send(text => text, 200);
@@ -30,7 +26,6 @@ function sendDialogue(thiz) {
 // The VM wrapper tail-calls native Reflect, which also runs for preloaded pages.
 const reflect = UE.findFunction("/Script/mucha.CPP_WBP_TalkWindow:Reflect");
 const nativeReflect = ptr(Instruction.parse(reflect.add(0x15)).opStr);
-
 Interceptor.attach(nativeReflect, {
     onEnter(args) {
         this.thiz = args[0];
@@ -72,8 +67,6 @@ UE.setHook("/Script/mucha.CPP_WBP_TalkWindow:HandleOpenAnimationFinished", {
         sendDialogue(thiz);
     }
 });
-
-const setters = new Set();
 
 UE.setHook("/Script/UMG.TextBlock:SetText", {
     onEnter(args) {
@@ -127,6 +120,7 @@ UE.setHook("/Script/UMG.RichTextBlock:SetText", {
     }
 });
 
+const setters = new Set();
 function hookNativeLogger(thiz) {
     const setter = thiz.readPointer().add(0x358).readPointer();
     if (setters.has(setter.toString())) {
@@ -149,3 +143,7 @@ function logUI(source, ctx, field) {
     console.warn(`[${source}] ctx:${JSON.stringify(ctx)}`);
     console.warn(`[${source}] ctxStr:${JSON.stringify(text)}\n`);
 }
+
+trans.replace(text => text
+    .replace(/<text\s+color="[^"]+">([\s\S]*?)<\/>/g, "$1")
+    .replace(/\r\n?/g, "\n").trim() || null);
