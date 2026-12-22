@@ -7,13 +7,12 @@
 // ==/UserScript==
 
 const UE = require("./libUnrealEngine.js");
-
 const ui = require("./libUI.js");
+
 ui.title = "FINAL FANTASY RESONANCE";
 ui.description = /*html*/ `
 <small class='text-muted'>Game Version: <code>1.0.2.0</code></small>
-<br>Choose which text Agent extracts.
-<br>Enable both options for dialogue, chat and captions without speaker names.
+<br>Configure hooks and text output.
 `;
 ui.options = [
     {
@@ -112,7 +111,9 @@ UE.setHook("/Script/UMG.TextBlock:SetText", {
         if (ctx.endsWith(".WBP_ChapterBegin_C.WidgetTree.WBP_ChapterTitle.WidgetTree.Text_ChapterNo") ||
             ctx.endsWith(".WBP_ChapterBegin_C.WidgetTree.WBP_ChapterTitle.WidgetTree.Text_ChapterName")) {
             handler = chapterHandler;
-        } else if (ctx.endsWith(".WBP_TitleLayout_C.WidgetTree.CommonTextBlock")) {
+        } else if (ctx.endsWith(".WBP_TitleLayout_C.WidgetTree.CommonTextBlock") ||
+            ctx.endsWith(".WBP_EquipDetail.WidgetTree.Text_Description")
+        ) {
             handler = scrollHandler;
         } else if (ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Text_Title")) {
             handler = genericHandler;
