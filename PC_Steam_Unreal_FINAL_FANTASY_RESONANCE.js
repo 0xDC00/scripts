@@ -86,7 +86,7 @@ UE.setHook("/Script/mucha.CPP_WBP_TalkWindow:HandleOpenAnimationFinished", {
             !ctx.endsWith(".WBP_Btl_UnitUILayout_C:DelaySetEntyVM") &&
             !ctx.endsWith(".WBP_Btl_UnitUILayout_C:SetCPP_VM_Battle")
         ) {
-            ui.config.debugLogs && logUI("TalkWindow:HandleOpenAnimationFinished", ctx, thiz.add(0x588));
+            logUI("TalkWindow:HandleOpenAnimationFinished", ctx, thiz.add(0x588));
             return;
         }
         activeWindows.add(thiz.toString());
@@ -142,7 +142,7 @@ UE.setHook("/Script/UMG.RichTextBlock:SetText", {
             !ctx.endsWith(".WBP_DialogChoiceEntry_C.WidgetTree.Text") &&
             !ctx.endsWith(".WBP_DialogLayout_C.WidgetTree.WBP_DialogBox.WidgetTree.Text_Message")
         ) {
-            ui.config.debugLogs && logUI("RichTextBlock:SetText", ctx, field);
+            logUI("RichTextBlock:SetText", ctx, field);
             return;
         }
         if (ui.config.dialogueOnly) {
@@ -162,15 +162,21 @@ function hookNativeLogger(thiz) {
     setters.add(setter.toString());
     Interceptor.attach(setter, {
         onEnter(args) {
-            ui.config.debugLogs && logUI("TextBlock:SetText native", UE.getObjectFullName(args[0]), args[1]);
+            logUI("TextBlock:SetText native", args[0], args[1]);
         }
     });
 }
 
 function logUI(source, ctx, field) {
+    if (!ui.config.debugLogs) {
+        return;
+    }
     const text = field.readFTextStringUE5();
     if (!text) {
         return;
+    }
+    if (typeof ctx !== "string") {
+        ctx = UE.getObjectFullName(ctx);
     }
     console.warn(`[${source}] ctx:${JSON.stringify(ctx)}`);
     console.warn(`[${source}] ctxStr:${JSON.stringify(text)}\n`);
