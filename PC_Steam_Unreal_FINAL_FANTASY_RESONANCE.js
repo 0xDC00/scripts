@@ -15,7 +15,13 @@ ui.options = [
         id: "dialogueOnly",
         type: "checkbox",
         label: "Dialogue only",
-        help: "Keep dialogue, speaker names, chat and captions. Hide menus, prompts, tutorials and other UI text."
+        help: "Keep dialogue, chat and captions. Hide menus, prompts, tutorials and other UI text."
+    },
+    {
+        id: "hideSpeakerNames",
+        type: "checkbox",
+        label: "Hide speaker names",
+        help: "Omit speaker names from dialogue output."
     }
 ];
 ui.open();
@@ -26,13 +32,15 @@ const genericHandler = trans.send(text => text, "200+");
 const chapterHandler = trans.send(text => text, "200+ +");
 const scrollHandler = trans.send(text => text, 200);
 
+const speakerContext = ".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkWindow_C.WidgetTree.Text_Name";
 const activeWindows = new Set();
 let speakerWindow = NULL;
 let speaker = "";
 
 function sendDialogue(thiz) {
     const body = thiz.add(0x588).readFTextStringUE5();
-    genericHandler(speaker && thiz.equals(speakerWindow) ? `${speaker}\n${body}` : body);
+    const showSpeaker = !ui.config.hideSpeakerNames && speaker && thiz.equals(speakerWindow);
+    genericHandler(showSpeaker ? `${speaker}\n${body}` : body);
 }
 
 // The VM wrapper tail-calls native Reflect, which also runs for preloaded pages.
@@ -87,7 +95,7 @@ UE.setHook("/Script/UMG.TextBlock:SetText", {
     onLeave() {
         const { thiz } = this;
         const ctx = UE.getObjectFullName(thiz);
-        if (ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkWindow_C.WidgetTree.Text_Name")) {
+        if (ctx.endsWith(speakerContext)) {
             speakerWindow = thiz.add(0x20).readPointer().add(0x20).readPointer();
             speaker = thiz.add(0x188).readFTextStringUE5();
             return;
@@ -152,7 +160,7 @@ function hookNativeLogger(thiz) {
 }
 
 function logUI(source, ctx, field) {
-    if (ui.config.dialogueOnly) {
+    if (ui.config.dialogueOnly || (ui.config.hideSpeakerNames && ctx.endsWith(speakerContext))) {
         return;
     }
     const text = field.readFTextStringUE5();
