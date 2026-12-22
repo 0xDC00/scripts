@@ -31,8 +31,9 @@ Interceptor.attach(nativeReflect, {
         this.thiz = args[0];
     },
     onLeave() {
-        if (activeWindows.has(this.thiz.toString())) {
-            sendDialogue(this.thiz);
+        const { thiz } = this;
+        if (activeWindows.has(thiz.toString())) {
+            sendDialogue(thiz);
         }
     }
 });
@@ -72,7 +73,8 @@ UE.setHook("/Script/UMG.TextBlock:SetText", {
         LOG_UI && hookNativeLogger(this.thiz);
     },
     onLeave() {
-        const ctx = UE.getObjectFullName(this.thiz);
+        const { thiz } = this;
+        const ctx = UE.getObjectFullName(thiz);
         let handler;
         if (ctx.endsWith(".WBP_ChapterBegin_C.WidgetTree.WBP_ChapterTitle.WidgetTree.Text_ChapterNo") ||
             ctx.endsWith(".WBP_ChapterBegin_C.WidgetTree.WBP_ChapterTitle.WidgetTree.Text_ChapterName")) {
@@ -80,15 +82,15 @@ UE.setHook("/Script/UMG.TextBlock:SetText", {
         } else if (ctx.endsWith(".WBP_TitleLayout_C.WidgetTree.CommonTextBlock")) {
             handler = scrollHandler;
         } else if (ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkWindow_C.WidgetTree.Text_Name")) {
-            speakerWindow = this.thiz.add(0x20).readPointer().add(0x20).readPointer();
-            speaker = this.thiz.add(0x188).readFTextStringUE5();
+            speakerWindow = thiz.add(0x20).readPointer().add(0x20).readPointer();
+            speaker = thiz.add(0x188).readFTextStringUE5();
             return;
         } else if (ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Text_Title")) {
             handler = genericHandler;
         } else {
             return;
         }
-        handler(this.thiz.add(0x188).readFTextStringUE5());
+        handler(thiz.add(0x188).readFTextStringUE5());
     }
 });
 
@@ -97,8 +99,9 @@ UE.setHook("/Script/UMG.RichTextBlock:SetText", {
         this.thiz = args[0];
     },
     onLeave() {
-        const ctx = UE.getObjectFullName(this.thiz);
-        const field = this.thiz.add(0x188);
+        const { thiz } = this;
+        const ctx = UE.getObjectFullName(thiz);
+        const field = thiz.add(0x188);
         const isSkill = ctx.endsWith(".WBP_BattleLayout_C.WidgetTree.WBP_Btl_SkillMsg.WidgetTree.Text") ||
             ctx.endsWith(".WBP_Tooltip.WidgetTree.WBP_Tooltip_Skill_C.WidgetTree.Text_Description");
         if (!isSkill &&
