@@ -8,6 +8,18 @@
 
 const UE = require("./libUnrealEngine.js");
 
+const ui = require("./libUI.js");
+ui.title = "FINAL FANTASY RESONANCE";
+ui.options = [
+    {
+        id: "dialogueOnly",
+        type: "checkbox",
+        label: "Dialogue only",
+        help: "Keep dialogue, speaker names, chat and captions. Hide menus, prompts, tutorials and other UI text."
+    }
+];
+ui.open();
+
 const LOG_UI = false; // Enable to discover widget contexts.
 
 const genericHandler = trans.send(text => text, "200+");
@@ -75,16 +87,20 @@ UE.setHook("/Script/UMG.TextBlock:SetText", {
     onLeave() {
         const { thiz } = this;
         const ctx = UE.getObjectFullName(thiz);
+        if (ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkWindow_C.WidgetTree.Text_Name")) {
+            speakerWindow = thiz.add(0x20).readPointer().add(0x20).readPointer();
+            speaker = thiz.add(0x188).readFTextStringUE5();
+            return;
+        }
+        if (ui.config.dialogueOnly) {
+            return;
+        }
         let handler;
         if (ctx.endsWith(".WBP_ChapterBegin_C.WidgetTree.WBP_ChapterTitle.WidgetTree.Text_ChapterNo") ||
             ctx.endsWith(".WBP_ChapterBegin_C.WidgetTree.WBP_ChapterTitle.WidgetTree.Text_ChapterName")) {
             handler = chapterHandler;
         } else if (ctx.endsWith(".WBP_TitleLayout_C.WidgetTree.CommonTextBlock")) {
             handler = scrollHandler;
-        } else if (ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkWindow_C.WidgetTree.Text_Name")) {
-            speakerWindow = thiz.add(0x20).readPointer().add(0x20).readPointer();
-            speaker = thiz.add(0x188).readFTextStringUE5();
-            return;
         } else if (ctx.endsWith(".WBP_TutorialLayout_C.WidgetTree.WBP_Tutorial.WidgetTree.Text_Title")) {
             handler = genericHandler;
         } else {
@@ -99,6 +115,9 @@ UE.setHook("/Script/UMG.RichTextBlock:SetText", {
         this.thiz = args[0];
     },
     onLeave() {
+        if (ui.config.dialogueOnly) {
+            return;
+        }
         const { thiz } = this;
         const ctx = UE.getObjectFullName(thiz);
         const field = thiz.add(0x188);
@@ -133,6 +152,9 @@ function hookNativeLogger(thiz) {
 }
 
 function logUI(source, ctx, field) {
+    if (ui.config.dialogueOnly) {
+        return;
+    }
     const text = field.readFTextStringUE5();
     if (!text) {
         return;
