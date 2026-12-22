@@ -20,7 +20,7 @@ let speaker = "";
 
 function sendDialogue(thiz) {
     const body = thiz.add(0x588).readFTextStringUE5();
-    genericHandler(speaker && thiz.equals(speakerWindow) ? speaker + "\n" + body : body);
+    genericHandler(speaker && thiz.equals(speakerWindow) ? `${speaker}\n${body}` : body);
 }
 
 // The VM wrapper tail-calls native Reflect, which also runs for preloaded pages.
@@ -48,7 +48,7 @@ UE.setHook("/Script/mucha.CPP_WBP_TalkWindow:HandleOpenAnimationFinished", {
         this.thiz = args[0];
     },
     onLeave() {
-        const thiz = this.thiz;
+        const { thiz } = this;
         const ctx = UE.getObjectFullName(thiz);
         if (!ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkEvent_Caption_telop_C") &&
             !ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkWindow_C") &&
@@ -58,9 +58,7 @@ UE.setHook("/Script/mucha.CPP_WBP_TalkWindow:HandleOpenAnimationFinished", {
             !ctx.endsWith(".WBP_Btl_UnitUILayout_C:DelaySetEntyVM") &&
             !ctx.endsWith(".WBP_Btl_UnitUILayout_C:SetCPP_VM_Battle")
         ) {
-            if (LOG_UI) {
-                logUI("TalkWindow:HandleOpenAnimationFinished", ctx, thiz.add(0x588));
-            }
+            LOG_UI && logUI("TalkWindow:HandleOpenAnimationFinished", ctx, thiz.add(0x588));
             return;
         }
         activeWindows.add(thiz.toString());
@@ -71,9 +69,7 @@ UE.setHook("/Script/mucha.CPP_WBP_TalkWindow:HandleOpenAnimationFinished", {
 UE.setHook("/Script/UMG.TextBlock:SetText", {
     onEnter(args) {
         this.thiz = args[0];
-        if (LOG_UI) {
-            hookNativeLogger(this.thiz);
-        }
+        LOG_UI && hookNativeLogger(this.thiz);
     },
     onLeave() {
         const ctx = UE.getObjectFullName(this.thiz);
@@ -110,9 +106,7 @@ UE.setHook("/Script/UMG.RichTextBlock:SetText", {
             !ctx.endsWith(".WBP_DialogChoiceEntry_C.WidgetTree.Text") &&
             !ctx.endsWith(".WBP_DialogLayout_C.WidgetTree.WBP_DialogBox.WidgetTree.Text_Message")
         ) {
-            if (LOG_UI) {
-                logUI("RichTextBlock:SetText", ctx, field);
-            }
+            LOG_UI && logUI("RichTextBlock:SetText", ctx, field);
             return;
         }
         const body = field.readFTextStringUE5().replace(/<IA\s+tag="[^"]+"\s*\/>/g, "▢");
