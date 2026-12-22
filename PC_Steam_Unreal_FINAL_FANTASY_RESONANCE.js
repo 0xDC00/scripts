@@ -40,7 +40,6 @@ const genericHandler = trans.send(text => text, "200+");
 const chapterHandler = trans.send(text => text, "200+ +");
 const scrollHandler = trans.send(text => text, 200);
 
-const speakerContext = ".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkWindow_C.WidgetTree.Text_Name";
 const activeWindows = new Set();
 let speakerWindow = NULL;
 let speaker = "";
@@ -87,7 +86,7 @@ UE.setHook("/Script/mucha.CPP_WBP_TalkWindow:HandleOpenAnimationFinished", {
             !ctx.endsWith(".WBP_Btl_UnitUILayout_C:DelaySetEntyVM") &&
             !ctx.endsWith(".WBP_Btl_UnitUILayout_C:SetCPP_VM_Battle")
         ) {
-            shouldLogUI() && logUI("TalkWindow:HandleOpenAnimationFinished", ctx, thiz.add(0x588));
+            ui.config.debugLogs && logUI("TalkWindow:HandleOpenAnimationFinished", ctx, thiz.add(0x588));
             return;
         }
         activeWindows.add(thiz.toString());
@@ -98,12 +97,12 @@ UE.setHook("/Script/mucha.CPP_WBP_TalkWindow:HandleOpenAnimationFinished", {
 UE.setHook("/Script/UMG.TextBlock:SetText", {
     onEnter(args) {
         this.thiz = args[0];
-        shouldLogUI() && hookNativeLogger(this.thiz);
+        ui.config.debugLogs && hookNativeLogger(this.thiz);
     },
     onLeave() {
         const { thiz } = this;
         const ctx = UE.getObjectFullName(thiz);
-        if (ctx.endsWith(speakerContext)) {
+        if (ctx.endsWith(".WBP_TalkEventLayout_C.WidgetTree.WBP_TalkWindow_C.WidgetTree.Text_Name")) {
             speakerWindow = thiz.add(0x20).readPointer().add(0x20).readPointer();
             speaker = thiz.add(0x188).readFTextStringUE5();
             return;
@@ -133,9 +132,6 @@ UE.setHook("/Script/UMG.RichTextBlock:SetText", {
         this.thiz = args[0];
     },
     onLeave() {
-        if (ui.config.dialogueOnly) {
-            return;
-        }
         const { thiz } = this;
         const ctx = UE.getObjectFullName(thiz);
         const field = thiz.add(0x188);
@@ -146,17 +142,16 @@ UE.setHook("/Script/UMG.RichTextBlock:SetText", {
             !ctx.endsWith(".WBP_DialogChoiceEntry_C.WidgetTree.Text") &&
             !ctx.endsWith(".WBP_DialogLayout_C.WidgetTree.WBP_DialogBox.WidgetTree.Text_Message")
         ) {
-            shouldLogUI() && logUI("RichTextBlock:SetText", ctx, field);
+            ui.config.debugLogs && logUI("RichTextBlock:SetText", ctx, field);
+            return;
+        }
+        if (ui.config.dialogueOnly) {
             return;
         }
         const body = field.readFTextStringUE5().replace(/<IA\s+tag="[^"]+"\s*\/>/g, "▢");
         isSkill ? scrollHandler(body) : genericHandler(body);
     }
 });
-
-function shouldLogUI() {
-    return ui.config.debugLogs && !ui.config.dialogueOnly;
-}
 
 const setters = new Set();
 function hookNativeLogger(thiz) {
@@ -167,15 +162,12 @@ function hookNativeLogger(thiz) {
     setters.add(setter.toString());
     Interceptor.attach(setter, {
         onEnter(args) {
-            shouldLogUI() && logUI("TextBlock:SetText native", UE.getObjectFullName(args[0]), args[1]);
+            ui.config.debugLogs && logUI("TextBlock:SetText native", UE.getObjectFullName(args[0]), args[1]);
         }
     });
 }
 
 function logUI(source, ctx, field) {
-    if (ui.config.hideSpeakerNames && ctx.endsWith(speakerContext)) {
-        return;
-    }
     const text = field.readFTextStringUE5();
     if (!text) {
         return;
