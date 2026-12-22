@@ -12,7 +12,22 @@ const __e =
     Process.platform === "linux" && arch === "arm64"
         ? Process.getModuleByName("libyuzu-android.so")
         : Process.mainModule ?? Process.enumerateModules()[0];
+const isAppleHvRyujinx = Process.platform === 'darwin' && arch === 'arm64' && (
+    null !== Process.findModuleByName('libryujinx.dylib') ||
+    (null !== __e.findExportByName('DotNetRuntimeInfo') && null !== Process.findModuleByName('Hypervisor'))
+);
+if (isAppleHvRyujinx) {
+    return (module.exports = exports = require('./libRyujinxAppleHv.js'));
+}
 if (null !== (Process.platform === 'linux' ? Module.findExportByName(null, 'DotNetRuntimeInfo') : __e.findExportByName('DotNetRuntimeInfo'))) {
+    if (
+        Process.platform === 'darwin' &&
+        arch === 'arm64' &&
+        null === Process.findModuleByName('libclrjit.dylib') &&
+        null === __e.findExportByName('getJit')
+    ) {
+        throw new Error('Ryujinx on macOS arm64 requires Hypervisor enabled with a game booted (single-file build without libclrjit.dylib cannot use JIT hook).');
+    }
     const ryujinx = require('./libRyujinx.js');
     const ryujinx_setHook = ryujinx.setHook;
     ryujinx.setHook = function(object, dfVer) {
