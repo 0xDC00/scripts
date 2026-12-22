@@ -329,6 +329,8 @@ function readFTextString(address) {
             length = data2.add(POINTER_SIZE).readU32();
         }
         catch {
+            console.error("ERROR: " + address + ' ' + data);
+            console.error(hexdump(data));
             value = data.add(0x28).readPointer();
             length = data.add(0x30).readU32();
         }
@@ -357,10 +359,12 @@ function readFTextStringUE5(address) {
     let str;
     if (!owner.isNull() && history.equals(owner.add(0x10)) &&
         history.readPointer().equals(history) && history.add(8).readPointer().equals(owner)) {
+        // Indirect display string
         const display = history.add(0x20).readPointer();
         if (display.isNull()) return '';
         str = display.add(0x10);
     } else {
+        // Inline FString
         for (const offset of [0x10, 0x18, 0x20, 0x28]) {
             const candidate = data.add(offset);
             const num = candidate.add(8).readS32();
@@ -370,6 +374,7 @@ function readFTextStringUE5(address) {
         }
         if (!str) return '';
         if (str.equals(data.add(0x20))) {
+            // Localized display string
             const display = data.add(0x30).readPointer();
             if (!display.isNull()) str = display.add(8);
         }
