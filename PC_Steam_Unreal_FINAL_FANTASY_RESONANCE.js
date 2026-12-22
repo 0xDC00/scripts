@@ -28,36 +28,19 @@ function sendDialogue(thiz) {
 }
 
 // The VM wrapper tail-calls native Reflect, which also runs for preloaded pages.
-function findNativeReflect() {
-    let address = UE.findFunction("/Script/mucha.CPP_WBP_TalkWindow:Reflect");
-    for (let i = 0; address && i < 15; i++) {
-        const instruction = Instruction.parse(address);
-        if (instruction.mnemonic === "jmp") {
-            return instruction.operands[0].type === "imm" ? ptr(instruction.opStr) : null;
-        }
-        if (instruction.mnemonic === "ret") {
-            break;
-        }
-        address = instruction.next;
-    }
-    return null;
-}
+const reflect = UE.findFunction("/Script/mucha.CPP_WBP_TalkWindow:Reflect");
+const nativeReflect = ptr(Instruction.parse(reflect.add(0x15)).opStr);
 
-const nativeReflect = findNativeReflect();
-if (nativeReflect) {
-    Interceptor.attach(nativeReflect, {
-        onEnter(args) {
-            this.thiz = args[0];
-        },
-        onLeave() {
-            if (activeWindows.has(this.thiz.toString())) {
-                sendDialogue(this.thiz);
-            }
+Interceptor.attach(nativeReflect, {
+    onEnter(args) {
+        this.thiz = args[0];
+    },
+    onLeave() {
+        if (activeWindows.has(this.thiz.toString())) {
+            sendDialogue(this.thiz);
         }
-    });
-} else {
-    console.error("Could not resolve native TalkWindow:Reflect");
-}
+    }
+});
 
 UE.setHook("/Script/mucha.CPP_WBP_TalkWindow:HandleCloseAnimationFinished", {
     onEnter(args) {
