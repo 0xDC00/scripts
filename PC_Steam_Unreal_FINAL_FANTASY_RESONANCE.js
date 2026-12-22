@@ -10,6 +10,11 @@ const UE = require("./libUnrealEngine.js");
 
 const ui = require("./libUI.js");
 ui.title = "FINAL FANTASY RESONANCE";
+ui.description = /*html*/ `
+<small class='text-muted'>Script version <code>1.0.2.0</code></small>
+<br>Choose which text Agent extracts.
+<br>Enable both options for dialogue, chat and captions without speaker names.
+`;
 ui.options = [
     {
         id: "dialogueOnly",
