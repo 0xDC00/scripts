@@ -34,6 +34,7 @@ ui.options = [
         defaultValue: false
     }
 ];
+const { config } = ui;
 ui.open();
 
 const genericHandler = trans.send(text => text, "200+");
@@ -46,7 +47,7 @@ let speaker = "";
 
 function sendDialogue(thiz) {
     const body = thiz.add(0x588).readFTextStringUE5();
-    const showSpeaker = !ui.config.hideSpeakerNames && speaker && thiz.equals(speakerWindow);
+    const showSpeaker = !config.hideSpeakerNames && speaker && thiz.equals(speakerWindow);
     genericHandler(showSpeaker ? `${speaker}\n${body}` : body);
 }
 
@@ -97,7 +98,7 @@ UE.setHook("/Script/mucha.CPP_WBP_TalkWindow:HandleOpenAnimationFinished", {
 UE.setHook("/Script/UMG.TextBlock:SetText", {
     onEnter(args) {
         this.thiz = args[0];
-        ui.config.debugLogs && hookNativeLogger(this.thiz);
+        config.debugLogs && hookNativeLogger(this.thiz);
     },
     onLeave() {
         const { thiz } = this;
@@ -107,7 +108,7 @@ UE.setHook("/Script/UMG.TextBlock:SetText", {
             speaker = thiz.add(0x188).readFTextStringUE5();
             return;
         }
-        if (ui.config.dialogueOnly) {
+        if (config.dialogueOnly) {
             return;
         }
         let handler;
@@ -145,7 +146,7 @@ UE.setHook("/Script/UMG.RichTextBlock:SetText", {
             logUI("RichTextBlock:SetText", ctx, field);
             return;
         }
-        if (ui.config.dialogueOnly) {
+        if (config.dialogueOnly) {
             return;
         }
         const body = field.readFTextStringUE5().replace(/<IA\s+tag="[^"]+"\s*\/>/g, "▢");
@@ -168,7 +169,7 @@ function hookNativeLogger(thiz) {
 }
 
 function logUI(source, ctx, field) {
-    if (!ui.config.debugLogs) {
+    if (!config.debugLogs) {
         return;
     }
     const text = field.readFTextStringUE5();
