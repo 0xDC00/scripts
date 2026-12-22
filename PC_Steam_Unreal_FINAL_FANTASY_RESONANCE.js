@@ -3,7 +3,10 @@
 // @version      1.0.2.0
 // @author       Mansive
 // @description  Steam
+// * Square Enix, LANCARSE Ltd.
 // * Unreal Engine 5
+//
+// https://store.steampowered.com/app/3259780/FINAL_FANTASY_RESONANCE/
 // ==/UserScript==
 
 const UE = require("./libUnrealEngine.js");
